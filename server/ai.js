@@ -308,19 +308,205 @@ function parseJobId(jobId) {
 }
 
 // ---------------------------------------------------------------------------
+// Tradução e detalhamento de códigos de erro da API Google Gemini
+// ---------------------------------------------------------------------------
+function tryExtractJsonError(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') {
+    const e = raw.error && typeof raw.error === 'object' ? raw.error : raw;
+    if (e.message || e.code || e.status) return e;
+  }
+  const str = String(raw);
+  const idx = str.indexOf('{');
+  if (idx === -1) return null;
+  try {
+    const parsed = JSON.parse(str.slice(idx));
+    return parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function buildGeminiError(source, { model = '', stage = '' } = {}) {
+  if (source?.isFormattedGeminiError) return source;
+
+  let httpStatus = Number(source?.status || source?.statusCode) || 0;
+  let rawCode = '';
+  let rawMessage = '';
+
+  // Caso 1: Objeto Interaction retornado com status === 'failed' ou 'cancelled'
+  // (a Interactions API retorna um array `interaction.errors: [{ code, message }]`)
+  if (source && typeof source === 'object' && !(source instanceof Error)) {
+    const errList = [
+      ...(Array.isArray(source.errors) ? source.errors : []),
+      ...(source.error ? [source.error] : []),
+    ];
+    const codes = [];
+    const msgs = [];
+    for (const item of errList) {
+      if (typeof item === 'string') {
+        msgs.push(item);
+      } else if (item && typeof item === 'object') {
+        if (item.code !== undefined && item.code !== null) codes.push(String(item.code));
+        else if (item.status) codes.push(String(item.status));
+        if (item.message) msgs.push(String(item.message));
+      }
+    }
+    rawCode = codes[0] || (source.status === 'cancelled' ? 'CANCELLED' : '');
+    rawMessage = msgs.join(' | ');
+  } else {
+    // Caso 2: Exceção lançada pelo SDK (@google/genai APIError / ApiError / GoogleGenAiError / HTTPClientError)
+    const parsed = tryExtractJsonError(source?.error) || tryExtractJsonError(source?.body) || tryExtractJsonError(source?.message);
+    if (parsed) {
+      if (!httpStatus && typeof parsed.code === 'number') httpStatus = parsed.code;
+      rawCode = String(parsed.status || (typeof parsed.code === 'string' ? parsed.code : '') || '');
+      rawMessage = String(parsed.message || '');
+      if (Array.isArray(parsed.details)) {
+        const reason = parsed.details.find((d) => d?.reason)?.reason;
+        if (reason && !rawCode.includes(reason)) rawCode = rawCode ? `${rawCode}/${reason}` : reason;
+      }
+    }
+    if (!rawCode) rawCode = String(source?.code || source?.name || '');
+    if (!rawMessage) {
+      const msg = String(source?.message || '');
+      const jsonIdx = msg.indexOf('{"error"');
+      rawMessage = (jsonIdx > 0 ? msg.slice(0, jsonIdx) : msg).replace(/^got status:\s*\w+\.\s*/i, '').trim();
+    }
+    const causeMsg = source?.cause?.cause?.message || source?.cause?.message || '';
+    if (causeMsg && !rawMessage.includes(causeMsg)) {
+      rawMessage = rawMessage ? `${rawMessage} (${causeMsg})` : causeMsg;
+    }
+  }
+
+  // Se o código veio como URI (ex.: "tag:googleapis.com,2024:google.rpc.Code/RESOURCE_EXHAUSTED"), extrai o segmento final
+  const shortCode = rawCode
+    ? rawCode.split(/[/:]/).filter(Boolean).pop().toUpperCase()
+    : '';
+  if (!httpStatus && /^\d{3}$/.test(shortCode)) {
+    httpStatus = Number(shortCode);
+  }
+
+  const hay = `${shortCode} ${rawCode} ${rawMessage} ${source?.name || ''}`;
+  const modelLabel = model ? ` (modelo ${model})` : '';
+
+  let codeTag = '';
+  let friendly = '';
+  let clientStatus = 502;
+
+  if (/API_KEY_INVALID|API key not valid|API_KEY_EXPIRED|INVALID_API_KEY/i.test(hay)) {
+    httpStatus = httpStatus || 400;
+    codeTag = `${httpStatus} · API_KEY_INVALID`;
+    clientStatus = 400;
+    friendly = 'A chave da API Gemini informada é inválida ou expirou. Acesse Configurações → Inteligência Artificial e verifique sua chave do Google AI Studio.';
+  } else if (httpStatus === 401 || /UNAUTHENTICATED|UNAUTHORIZED/i.test(hay)) {
+    httpStatus = 401;
+    codeTag = '401 · UNAUTHENTICATED';
+    clientStatus = 400;
+    friendly = 'Falha de autenticação na API Gemini. Verifique se a chave da API está correta e ativa em Configurações.';
+  } else if (httpStatus === 403 || /PERMISSION_DENIED|FORBIDDEN|BILLING_DISABLED|ACCESS_DENIED/i.test(hay)) {
+    httpStatus = 403;
+    codeTag = '403 · PERMISSION_DENIED';
+    clientStatus = 400;
+    friendly = `Permissão negada pela API Gemini${modelLabel}. Sua chave não tem acesso a este modelo ou o projeto não está habilitado no Google AI Studio.`;
+  } else if (httpStatus === 404 || /NOT_FOUND|MODEL_NOT_FOUND|is not found|is not supported for/i.test(hay)) {
+    httpStatus = 404;
+    codeTag = '404 · NOT_FOUND';
+    clientStatus = 404;
+    friendly = `Recurso ou modelo não encontrado na API Gemini${modelLabel}. Verifique em Configurações se o nome do modelo está correto (ex.: gemini-3.8-flash) ou tente enviar o arquivo novamente.`;
+  } else if (httpStatus === 429 || /RESOURCE_EXHAUSTED|QUOTA|RATE_LIMIT|RATELIMIT|TOO_MANY_REQUESTS|Too Many Requests|\b429\b/i.test(hay)) {
+    httpStatus = 429;
+    codeTag = '429 · RESOURCE_EXHAUSTED';
+    clientStatus = 429;
+    friendly = `Limite de cota ou de requisições atingido na API Gemini${modelLabel}. Você excedeu o limite de requisições por minuto (RPM) ou a cota diária de tokens do seu plano no Google AI Studio. Aguarde cerca de 1 minuto para tentar novamente ou alterne para outra chave/provedor (ChatGPT ou Claude) em Configurações.`;
+  } else if (/FAILED_PRECONDITION|free tier is not available|location is not supported/i.test(hay)) {
+    httpStatus = httpStatus || 400;
+    codeTag = `${httpStatus} · FAILED_PRECONDITION`;
+    clientStatus = 400;
+    friendly = 'Pré-condição não atendida na API Gemini: o recurso ou nível gratuito não está disponível para a região ou conta associada a esta chave no Google AI Studio.';
+  } else if (httpStatus === 413 || /PAYLOAD_TOO_LARGE|REQUEST_TOO_LARGE|FILE_TOO_LARGE|exceeds the limit/i.test(hay)) {
+    httpStatus = 413;
+    codeTag = '413 · PAYLOAD_TOO_LARGE';
+    clientStatus = 413;
+    friendly = 'O arquivo do edital excede o limite de tamanho ou páginas aceito pela API Gemini. Tente enviar apenas o PDF principal do edital.';
+  } else if (httpStatus === 408 || httpStatus === 504 || /DEADLINE_EXCEEDED|RequestTimeoutError|TIMEOUT|timed out|AbortError/i.test(hay)) {
+    httpStatus = httpStatus || 504;
+    codeTag = `${httpStatus} · DEADLINE_EXCEEDED`;
+    clientStatus = 504;
+    friendly = `Tempo limite excedido na API Gemini${modelLabel}: o processamento do edital demorou mais do que o tempo máximo permitido pela API (comum em PDFs muito extensos ou digitalizados como imagem). Tente novamente em instantes.`;
+  } else if (httpStatus === 499 || /CANCELLED|CANCELED|RequestAbortedError/i.test(hay)) {
+    httpStatus = 499;
+    codeTag = '499 · CANCELLED';
+    clientStatus = 502;
+    friendly = 'O processamento do edital foi cancelado pela API Gemini antes de ser concluído. Tente analisar o arquivo novamente.';
+  } else if (httpStatus === 503 || /UNAVAILABLE|OVERLOADED|high demand|Service Unavailable|capacity/i.test(hay)) {
+    httpStatus = 503;
+    codeTag = '503 · UNAVAILABLE';
+    clientStatus = 503;
+    friendly = `Serviço temporariamente indisponível ou sobrecarregado na API Gemini${modelLabel}. Os servidores do Google estão com alta demanda no momento; aguarde alguns segundos e tente novamente.`;
+  } else if (/ConnectionError|fetch failed|ECONNRESET|ENOTFOUND|ETIMEDOUT|UND_ERR/i.test(hay)) {
+    httpStatus = httpStatus || 502;
+    codeTag = `${httpStatus} · CONNECTION_ERROR`;
+    clientStatus = 502;
+    friendly = 'Falha de conexão de rede ao comunicar com os servidores da API Gemini. Tente novamente em alguns instantes.';
+  } else if (httpStatus === 400 || /INVALID_ARGUMENT|BAD_REQUEST|InvalidRequestError/i.test(hay)) {
+    httpStatus = 400;
+    codeTag = '400 · INVALID_ARGUMENT';
+    clientStatus = 400;
+    if (/token|context length|too long|maximum context|max_tokens/i.test(hay)) {
+      friendly = `O documento enviado ultrapassa o limite de tokens suportado pelo modelo${modelLabel}. Tente enviar apenas o edital principal.`;
+    } else if (/safety|blocked|recitation|prohibited/i.test(hay)) {
+      friendly = 'A análise foi bloqueada pelos filtros de segurança de conteúdo da API Gemini.';
+    } else if (/pdf|document|page|corrupt|encrypt|password|mime|empty|no pages|Unable to process/i.test(hay)) {
+      friendly = 'A API Gemini não conseguiu ler o arquivo PDF enviado (verifique se o PDF não está protegido por senha, corrompido, vazio ou em formato inválido).';
+    } else {
+      friendly = `A API Gemini recusou os parâmetros ou o arquivo enviado${modelLabel}.`;
+    }
+  } else if (httpStatus === 500 || /INTERNAL|DATA_LOSS|UNKNOWN/i.test(hay)) {
+    httpStatus = 500;
+    codeTag = `500 · ${shortCode || 'INTERNAL'}`;
+    clientStatus = 502;
+    friendly = `Erro interno nos servidores da API Gemini${modelLabel} ao processar o documento (pode ocorrer em PDFs muito grandes ou complexos). Tente novamente em alguns instantes.`;
+  } else {
+    const codeLabel = [httpStatus ? String(httpStatus) : '', shortCode && shortCode !== String(httpStatus) ? shortCode : ''].filter(Boolean).join(' · ') || 'ERRO_DESCONHECIDO';
+    codeTag = codeLabel;
+    clientStatus = httpStatus >= 400 && httpStatus < 500 ? httpStatus : 502;
+    friendly = `Não foi possível concluir o processamento na API Gemini${modelLabel}${stage ? ` durante ${stage}` : ''}.`;
+  }
+
+  const cleanDetail = rawMessage
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 260);
+  const detailSuffix = cleanDetail && !friendly.toLowerCase().includes(cleanDetail.toLowerCase())
+    ? ` Detalhe retornado pela API: "${cleanDetail}".`
+    : '';
+
+  const err = new Error(`API Gemini [Código ${codeTag}]: ${friendly}${detailSuffix}`);
+  err.status = clientStatus;
+  err.geminiCode = codeTag;
+  err.isFormattedGeminiError = true;
+  return err;
+}
+
+// ---------------------------------------------------------------------------
 // Adaptador 1: Google Gemini (@google/genai Interactions API)
 // ---------------------------------------------------------------------------
-async function waitGeminiFileActive(ai, file) {
+async function waitGeminiFileActive(ai, file, model = '') {
   let f = file;
   for (let i = 0; i < 20 && f.state && f.state !== 'ACTIVE'; i++) {
-    if (f.state === 'FAILED') throw new Error('Falha ao processar o arquivo na API Gemini.');
+    if (f.state === 'FAILED') {
+      throw buildGeminiError(
+        { errors: [f.error || { code: 'INVALID_ARGUMENT', message: 'O arquivo PDF enviado falhou na validação da Files API.' }] },
+        { model, stage: 'o processamento do PDF enviado' },
+      );
+    }
     await new Promise((r) => setTimeout(r, 1000));
     f = await ai.files.get({ name: f.name });
   }
   return f;
 }
 
-async function toGeminiParts(ai, items) {
+async function toGeminiParts(ai, items, model = '') {
   const parts = [];
   for (const item of items) {
     if (item.kind === 'text') {
@@ -330,14 +516,20 @@ async function toGeminiParts(ai, items) {
         parts.push({ type: 'document', data: item.buffer.toString('base64'), mime_type: 'application/pdf' });
       } else {
         try {
-          const uploaded = await waitGeminiFileActive(ai, await ai.files.upload({
-            file: new Blob([item.buffer], { type: 'application/pdf' }),
-            config: { mimeType: 'application/pdf' },
-          }));
+          const uploaded = await waitGeminiFileActive(
+            ai,
+            await ai.files.upload({
+              file: new Blob([item.buffer], { type: 'application/pdf' }),
+              config: { mimeType: 'application/pdf' },
+            }),
+            model,
+          );
           parts.push({ type: 'document', uri: uploaded.uri, mime_type: uploaded.mimeType || 'application/pdf' });
         } catch (err) {
-          if (item.buffer.length > 10 * 1024 * 1024) {
-            throw new Error(`Falha ao enviar o PDF para a API Gemini (${err.message}).`);
+          const formatted = buildGeminiError(err, { model, stage: 'o envio do PDF' });
+          // Se foi erro de autenticação, permissão ou cota excedida (400/401/403/429), lança imediatamente com a mensagem clara
+          if (formatted.status === 400 || formatted.status === 429 || item.buffer.length > 10 * 1024 * 1024) {
+            throw formatted;
           }
           parts.push({ type: 'document', data: item.buffer.toString('base64'), mime_type: 'application/pdf' });
         }
@@ -348,12 +540,18 @@ async function toGeminiParts(ai, items) {
         parts.push({ type: 'image', data: item.buffer.toString('base64'), mime_type: mime });
       } else {
         try {
-          const uploaded = await waitGeminiFileActive(ai, await ai.files.upload({
-            file: new Blob([item.buffer], { type: mime }),
-            config: { mimeType: mime },
-          }));
+          const uploaded = await waitGeminiFileActive(
+            ai,
+            await ai.files.upload({
+              file: new Blob([item.buffer], { type: mime }),
+              config: { mimeType: mime },
+            }),
+            model,
+          );
           parts.push({ type: 'image', uri: uploaded.uri, mime_type: uploaded.mimeType || mime });
-        } catch {
+        } catch (err) {
+          const formatted = buildGeminiError(err, { model, stage: 'o envio da imagem' });
+          if (formatted.status === 400 || formatted.status === 429) throw formatted;
           parts.push({ type: 'image', data: item.buffer.toString('base64'), mime_type: mime });
         }
       }
@@ -363,65 +561,90 @@ async function toGeminiParts(ai, items) {
 }
 
 async function runGeminiStructured(cfg, { system, items, schema }) {
-  const ai = new GoogleGenAI({ apiKey: cfg.apiKey, apiVersion: 'v1beta' });
-  const parts = await toGeminiParts(ai, items);
-  const baseReq = {
-    model: cfg.model,
-    system_instruction: system,
-    input: [{ type: 'user_input', content: parts }],
-    generation_config: { thinking_level: 'low' },
-    response_format: { type: 'text', mime_type: 'application/json', schema },
-  };
-
-  let interaction;
   try {
-    interaction = await ai.interactions.create(
-      { ...baseReq, background: true, store: true },
-      { timeout_ms: 45_000, maxRetries: 1 },
-    );
-  } catch (err) {
-    if (err.status === 400 && /background|store/i.test(err.message || '')) {
+    const ai = new GoogleGenAI({ apiKey: cfg.apiKey, apiVersion: 'v1beta' });
+    const parts = await toGeminiParts(ai, items, cfg.model);
+    const baseReq = {
+      model: cfg.model,
+      system_instruction: system,
+      input: [{ type: 'user_input', content: parts }],
+      generation_config: { thinking_level: 'low' },
+      response_format: { type: 'text', mime_type: 'application/json', schema },
+    };
+
+    let interaction;
+    try {
       interaction = await ai.interactions.create(
-        { ...baseReq, store: false },
-        { timeout_ms: 240_000, maxRetries: 1 },
+        { ...baseReq, background: true, store: true },
+        { timeout_ms: 45_000, maxRetries: 1 },
       );
+    } catch (err) {
+      if (err.status === 400 && /background|store/i.test(err.message || '')) {
+        interaction = await ai.interactions.create(
+          { ...baseReq, store: false },
+          { timeout_ms: 240_000, maxRetries: 1 },
+        );
+        return { status: 'completed', output: interaction.output_text || '', model: interaction.model || cfg.model };
+      }
+      throw buildGeminiError(err, { model: cfg.model, stage: 'a análise do documento' });
+    }
+
+    if (interaction.status === 'completed') {
       return { status: 'completed', output: interaction.output_text || '', model: interaction.model || cfg.model };
     }
-    throw err;
+    if (interaction.status === 'failed' || interaction.status === 'cancelled') {
+      const bgErr = buildGeminiError(interaction, { model: cfg.model, stage: 'a análise em segundo plano' });
+      // Se falhou imediatamente em modo background sem ser erro de cota (429) ou chave (400), tenta execução direta síncrona
+      if (bgErr.status !== 429 && bgErr.status !== 400) {
+        try {
+          const syncRes = await ai.interactions.create(
+            { ...baseReq, store: false },
+            { timeout_ms: 240_000, maxRetries: 1 },
+          );
+          if (syncRes.status === 'completed' || syncRes.output_text) {
+            return { status: 'completed', output: syncRes.output_text || '', model: syncRes.model || cfg.model };
+          }
+        } catch (syncErr) {
+          throw buildGeminiError(syncErr, { model: cfg.model, stage: 'a análise do documento' });
+        }
+      }
+      throw bgErr;
+    }
+    return { status: interaction.status || 'in_progress', jobId: `gemini:${interaction.id}`, model: cfg.model };
+  } catch (err) {
+    throw buildGeminiError(err, { model: cfg.model, stage: 'a análise do documento' });
   }
-
-  if (interaction.status === 'completed') {
-    return { status: 'completed', output: interaction.output_text || '', model: interaction.model || cfg.model };
-  }
-  if (interaction.status === 'failed' || interaction.status === 'cancelled') {
-    throw new Error(interaction.error?.message || 'A API Gemini não conseguiu concluir o processamento.');
-  }
-  return { status: interaction.status || 'in_progress', jobId: `gemini:${interaction.id}`, model: cfg.model };
 }
 
 async function pollGeminiStructured(cfg, rawId) {
-  const ai = new GoogleGenAI({ apiKey: cfg.apiKey, apiVersion: 'v1beta' });
-  const interaction = await ai.interactions.get(rawId, {}, { timeout_ms: 20_000, maxRetries: 1 });
-  if (interaction.status === 'completed') {
-    return { status: 'completed', output: interaction.output_text || '', model: interaction.model || cfg.model };
+  try {
+    const ai = new GoogleGenAI({ apiKey: cfg.apiKey, apiVersion: 'v1beta' });
+    const interaction = await ai.interactions.get(rawId, {}, { timeout_ms: 20_000, maxRetries: 1 });
+    if (interaction.status === 'completed') {
+      return { status: 'completed', output: interaction.output_text || '', model: interaction.model || cfg.model };
+    }
+    if (interaction.status === 'failed' || interaction.status === 'cancelled') {
+      throw buildGeminiError(interaction, { model: interaction.model || cfg.model, stage: 'o processamento do edital' });
+    }
+    return { status: interaction.status || 'in_progress', jobId: `gemini:${rawId}` };
+  } catch (err) {
+    throw buildGeminiError(err, { model: cfg.model, stage: 'a consulta do processamento' });
   }
-  if (interaction.status === 'failed' || interaction.status === 'cancelled') {
-    const err = new Error(interaction.error?.message || 'Falha ao processar na API Gemini.');
-    err.status = 502;
-    throw err;
-  }
-  return { status: interaction.status || 'in_progress', jobId: `gemini:${rawId}` };
 }
 
 async function runGeminiText(cfg, { system, prompt }) {
-  const ai = new GoogleGenAI({ apiKey: cfg.apiKey, apiVersion: 'v1beta' });
-  const r = await ai.interactions.create({
-    model: cfg.model,
-    ...(system ? { system_instruction: system } : {}),
-    input: prompt,
-    store: false,
-  });
-  return (r.output_text || '').trim();
+  try {
+    const ai = new GoogleGenAI({ apiKey: cfg.apiKey, apiVersion: 'v1beta' });
+    const r = await ai.interactions.create({
+      model: cfg.model,
+      ...(system ? { system_instruction: system } : {}),
+      input: prompt,
+      store: false,
+    });
+    return (r.output_text || '').trim();
+  } catch (err) {
+    throw buildGeminiError(err, { model: cfg.model });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -939,18 +1162,61 @@ export async function getGabaritoJobStatus(jobId, opts, userId = null) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Resumo de alterações no monitoramento & Teste de conexão
+// 3. Resumo de alterações no monitoramento (individual e em lote único) & Teste de conexão
 // ---------------------------------------------------------------------------
-export async function summarizeChange({ orgao, added, removed, newLinks, userId = null }) {
-  if (!(await aiAvailable(userId))) return '';
+/**
+ * Resume as alterações de TODOS os concursos modificados em uma ÚNICA requisição à API de IA,
+ * preservando a cota de requisições do usuário.
+ * @param {Array<{id: string, orgao: string, sigla?: string, added: string[], removed: string[], newLinks: Array<{text: string, href: string}>}>} items
+ * @param {string|null} userId
+ * @returns {Promise<Record<string, string>>} Mapa { [concursoId]: resumo }
+ */
+export async function summarizeChangesBatch(items = [], userId = null) {
+  if (!Array.isArray(items) || !items.length) return {};
+  if (!(await aiAvailable(userId))) return {};
+
   try {
     const cfg = await requireProviderConfig(userId);
-    const prompt = `Concurso: ${orgao}\n\nNovos links/documentos:\n${newLinks.map((l) => `- ${l.text} (${l.href})`).join('\n') || '(nenhum)'}\n\nTrechos adicionados:\n${added.join('\n').slice(0, 6000) || '(nenhum)'}\n\nTrechos removidos:\n${removed.join('\n').slice(0, 3000) || '(nenhum)'}\n\nResuma o que mudou.`;
-    return await dispatchText(cfg, { system: SYSTEM_MONITOR, prompt });
+
+    if (items.length === 1) {
+      const it = items[0];
+      const prompt = `Concurso: ${it.orgao}\n\nNovos links/documentos:\n${(it.newLinks || []).map((l) => `- ${l.text} (${l.href})`).join('\n') || '(nenhum)'}\n\nTrechos adicionados:\n${(it.added || []).join('\n').slice(0, 6000) || '(nenhum)'}\n\nTrechos removidos:\n${(it.removed || []).join('\n').slice(0, 3000) || '(nenhum)'}\n\nResuma o que mudou.`;
+      const resumo = await dispatchText(cfg, { system: SYSTEM_MONITOR, prompt });
+      return resumo ? { [it.id]: resumo } : {};
+    }
+
+    const perItemBudget = Math.max(800, Math.floor(14_000 / items.length));
+    const blocos = items.map((it, idx) => {
+      const linksTxt = (it.newLinks || []).slice(0, 20).map((l) => `- ${l.text} (${l.href})`).join('\n') || '(nenhum)';
+      const addTxt = (it.added || []).join('\n').slice(0, perItemBudget) || '(nenhum)';
+      const remTxt = (it.removed || []).join('\n').slice(0, Math.floor(perItemBudget / 2)) || '(nenhum)';
+      return `=== CONCURSO #${idx + 1} | ID: "${it.id}" | ÓRGÃO: ${it.sigla ? `${it.sigla} - ` : ''}${it.orgao} ===\nNovos links/documentos:\n${linksTxt}\nTrechos adicionados:\n${addTxt}\nTrechos removidos:\n${remTxt}`;
+    }).join('\n\n');
+
+    const batchSystem = `${SYSTEM_MONITOR}\nVocê receberá alterações de múltiplos concursos em uma única requisição. Para cada concurso, gere um resumo independente de no máximo 2 frases em português. Responda EXCLUSIVAMENTE com um objeto JSON válido no formato {"resumos": {"<ID_DO_CONCURSO>": "Resumo em até 2 frases..."}} sem markdown adicional.`;
+    const batchPrompt = `Gere o resumo das alterações detectadas para cada um dos ${items.length} concursos abaixo no formato JSON {"resumos": {"<id>": "<resumo>"}}:\n\n${blocos}`;
+
+    const raw = await dispatchText(cfg, { system: batchSystem, prompt: batchPrompt });
+    const parsed = parseJsonResult(raw, '');
+    const map = parsed?.resumos && typeof parsed.resumos === 'object' ? parsed.resumos : parsed;
+    if (!map || typeof map !== 'object') return {};
+
+    const out = {};
+    for (const it of items) {
+      if (typeof map[it.id] === 'string' && map[it.id].trim()) {
+        out[it.id] = map[it.id].trim();
+      }
+    }
+    return out;
   } catch (err) {
-    console.warn('[ai] Falha ao resumir alteração:', err.message);
-    return '';
+    console.warn('[ai] Falha ao resumir alterações em lote:', err.message);
+    return {};
   }
+}
+
+export async function summarizeChange({ id = 'single', orgao, added = [], removed = [], newLinks = [], userId = null }) {
+  const map = await summarizeChangesBatch([{ id, orgao, added, removed, newLinks }], userId);
+  return map[id] || '';
 }
 
 export async function testAi(userId = null, providerOverride = null) {

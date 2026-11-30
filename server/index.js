@@ -205,7 +205,7 @@ app.post('/api/concursos', requireAuth, wrap(async (req, res) => {
   validate(data);
   const c = await db.createConcurso(req.user.id, { origem: 'manual', ...data, monitor: data.url ? { ativo: true } : undefined });
   res.status(201).json(publicConcurso(c, { full: true }));
-  if (c.url) checkConcurso(req.user.id, c.id).catch(() => {});
+  if (c.url) checkConcurso(req.user.id, c.id, { skipAi: true }).catch(() => {});
 }));
 
 app.put('/api/concursos/:id', requireAuth, wrap(async (req, res) => {
@@ -217,7 +217,7 @@ app.put('/api/concursos/:id', requireAuth, wrap(async (req, res) => {
   if (urlChanged) data.monitor = data.url ? { ativo: true } : undefined;
   const c = await db.updateConcurso(req.user.id, req.params.id, data);
   res.json(publicConcurso(c, { full: true }));
-  if (urlChanged && c.url) checkConcurso(req.user.id, c.id).catch(() => {});
+  if (urlChanged && c.url) checkConcurso(req.user.id, c.id, { skipAi: true }).catch(() => {});
 }));
 
 app.delete('/api/concursos/:id', requireAuth, wrap(async (req, res) => {
@@ -225,11 +225,26 @@ app.delete('/api/concursos/:id', requireAuth, wrap(async (req, res) => {
   res.status(ok ? 204 : 404).end();
 }));
 
-// ----------------------------- Monitoramento -----------------------------
+// ----------------------------- Monitoramento (em lote único) -----------------------------
 app.post('/api/concursos/:id/verificar', requireAuth, wrap(async (req, res) => {
-  const r = await checkConcurso(req.user.id, req.params.id, { manual: true });
+  if (req.body?.apenasEste === true) {
+    const r = await checkConcurso(req.user.id, req.params.id, { manual: true });
+    const updated = await db.getConcurso(req.user.id, req.params.id);
+    return res.json({ ...r, verificados: 1, alterados: r.alterado ? 1 : 0, requisicoesIa: r.alterado ? 1 : 0, concurso: publicConcurso(updated, { full: true }) });
+  }
+  if (isRunning()) return res.status(409).json({ error: 'Uma verificação já está em andamento.' });
+  const batch = await runAll('manual', req.user.id, { includeConcursoId: req.params.id });
   const updated = await db.getConcurso(req.user.id, req.params.id);
-  res.json({ ...r, concurso: publicConcurso(updated, { full: true }) });
+  const itemRes = batch.resultados?.[req.params.id] || { alterado: false };
+  if (itemRes.erro && batch.verificados === 0) {
+    throw Object.assign(new Error(`Falha ao acessar a página: ${itemRes.erro}`), { status: 502 });
+  }
+  res.json({
+    ...batch,
+    alterado: Boolean(itemRes.alterado),
+    erro: itemRes.erro || null,
+    concurso: updated ? publicConcurso(updated, { full: true }) : null,
+  });
 }));
 
 app.put('/api/concursos/:id/monitor', requireAuth, wrap(async (req, res) => {
@@ -244,7 +259,19 @@ app.put('/api/concursos/:id/monitor', requireAuth, wrap(async (req, res) => {
 
 app.post('/api/monitor/executar', requireAuth, wrap(async (req, res) => {
   if (isRunning()) return res.status(409).json({ error: 'Uma verificação já está em andamento.' });
-  res.json(await runAll('manual', req.user.id));
+  const concursoId = req.body?.concursoId || null;
+  const batch = await runAll('manual', req.user.id, { includeConcursoId: concursoId });
+  if (concursoId) {
+    const updated = await db.getConcurso(req.user.id, concursoId);
+    const itemRes = batch.resultados?.[concursoId] || { alterado: false };
+    return res.json({
+      ...batch,
+      alterado: Boolean(itemRes.alterado),
+      erro: itemRes.erro || null,
+      concurso: updated ? publicConcurso(updated, { full: true }) : null,
+    });
+  }
+  res.json(batch);
 }));
 
 // ----------------------------- Notificações -----------------------------
@@ -431,15 +458,17 @@ app.use((err, req, res, next) => {
   const status = isUpstreamAiAuth ? 400 : (err.status || (err.type === 'entity.too.large' ? 413 : 500));
   const causeMsg = err.cause?.cause?.message || err.cause?.message || '';
   if (status >= 500) console.error('[api]', err, causeMsg ? `(causa: ${causeMsg})` : '');
-  const message = err.type === 'entity.too.large'
-    ? 'Arquivo muito grande (máx. ~40 MB).'
-    : /API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(err.message || '')
-      ? 'Chave da API Gemini inválida ou sem permissão.'
-      : isUpstreamAiAuth && !/inválida/i.test(err.message || '')
-        ? 'Chave da API de IA inválida ou sem permissão.'
-        : causeMsg && !err.message.includes(causeMsg)
-          ? `${err.message} (${causeMsg})`
-          : err.message || 'Erro interno.';
+  const message = err.isFormattedGeminiError
+    ? err.message
+    : err.type === 'entity.too.large'
+      ? 'Arquivo muito grande (máx. ~40 MB).'
+      : /API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(err.message || '')
+        ? 'Chave da API Gemini inválida ou sem permissão.'
+        : isUpstreamAiAuth && !/inválida/i.test(err.message || '')
+          ? 'Chave da API de IA inválida ou sem permissão.'
+          : causeMsg && !err.message.includes(causeMsg)
+            ? `${err.message} (${causeMsg})`
+            : err.message || 'Erro interno.';
   res.status(status).json({ error: message });
 });
 

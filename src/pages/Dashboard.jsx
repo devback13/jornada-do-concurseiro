@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Search, Sparkles, PenLine, CalendarCheck, Radar, Trophy, Layers, SlidersHorizontal, Inbox } from 'lucide-react';
+import { Search, Sparkles, PenLine, CalendarCheck, Radar, Trophy, Layers, SlidersHorizontal, Inbox, RefreshCw } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { navigate } from '../lib/router.js';
 import { getStatus, daysUntil, fmtDateLong, relDays, salaryRange } from '../lib/format.js';
@@ -31,9 +31,27 @@ export default function Dashboard({ user }) {
   const [q, setQ] = useState('');
   const [filter, setFilter] = useState(() => sessionStorage.getItem('jc-filter') || 'todos');
   const [sort, setSort] = useState(() => sessionStorage.getItem('jc-sort') || 'prova');
+  const [checkingAll, setCheckingAll] = useState(false);
   const toast = useToast();
 
   const load = useCallback(() => api.listConcursos().then(setList).catch((e) => { setList([]); toast(e.message, { type: 'error' }); }), [toast]);
+
+  const monitorarTodos = async () => {
+    setCheckingAll(true);
+    try {
+      const r = await api.runMonitor();
+      toast(
+        `${r.verificados} concurso(s) verificado(s) em lote único (${r.alterados} com alterações · ${r.requisicoesIa || 0} req. à IA).`,
+        { type: r.alterados ? 'warning' : 'success' },
+      );
+      window.dispatchEvent(new Event('jc:notificacoes'));
+      await load();
+    } catch (e) {
+      toast(e.message, { type: 'error' });
+    } finally {
+      setCheckingAll(false);
+    }
+  };
   useEffect(() => {
     load();
     window.addEventListener('jc:refresh', load);
@@ -111,11 +129,17 @@ export default function Dashboard({ user }) {
 
   return (
     <>
-      <section className="page-head">
+      <section className="page-head row between wrap gap-sm">
         <div>
           <h1>Meus concursos</h1>
           <p className="muted">Acompanhe prazos, provas e novidades dos certames que você quer conquistar.</p>
         </div>
+        {stats.monitorados > 0 && (
+          <button className="btn btn-outline" onClick={monitorarTodos} disabled={checkingAll} title="Verifica todas as páginas monitoradas em uma única requisição consolidada">
+            <RefreshCw size={16} className={checkingAll ? 'spin' : ''} />
+            {checkingAll ? 'Verificando páginas…' : `Verificar todas as páginas (${stats.monitorados})`}
+          </button>
+        )}
       </section>
 
       <section className="stats" aria-label="Resumo">

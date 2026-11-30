@@ -96,9 +96,19 @@ export default function MonitorTab({ concurso: c, setConcurso }) {
     setChecking(true);
     try {
       const r = await api.verificar(c.id);
-      setConcurso(r.concurso);
-      toast(r.alterado ? 'Alteração detectada! Confira o histórico.' : 'Nenhuma alteração desde a última verificação.', { type: r.alterado ? 'warning' : 'success' });
-      if (r.alterado) window.dispatchEvent(new Event('jc:notificacoes'));
+      if (r.concurso) setConcurso(r.concurso);
+      const batchNote = r.verificados > 1
+        ? ` (${r.verificados} concursos verificados em lote · ${r.requisicoesIa || 0} req. à IA)`
+        : '';
+      toast(
+        r.alterado
+          ? `Alteração detectada nesta página! Confira o histórico.${batchNote}`
+          : r.alterados > 0
+            ? `Nenhuma alteração nesta página, mas ${r.alterados} outro(s) concurso(s) tiveram novidades.${batchNote}`
+            : `Nenhuma alteração desde a última verificação.${batchNote}`,
+        { type: r.alterado || r.alterados > 0 ? 'warning' : 'success' },
+      );
+      if (r.alterado || r.alterados > 0) window.dispatchEvent(new Event('jc:notificacoes'));
     } catch (e) {
       toast(e.message, { type: 'error' });
       api.getConcurso(c.id).then(setConcurso).catch(() => {});
@@ -132,8 +142,8 @@ export default function MonitorTab({ concurso: c, setConcurso }) {
           </div>
           {config && (
             <p className="muted small">
-              Verificações automáticas às {(config.monitorHorarios || []).join(' e ')}
-              {config.iaDisponivel && <> · <Sparkles size={12} /> resumos das alterações gerados por {config.aiProviderLabel || 'IA'}</>}
+              Verificações automáticas em lote único às {(config.monitorHorarios || []).join(' e ')}
+              {config.iaDisponivel && <> · <Sparkles size={12} /> todos os concursos resumidos em 1 única requisição por {config.aiProviderLabel || 'IA'}</>}
               {config.telegram?.pronto && <> · <Send size={12} /> alertas no Telegram ativos ({config.telegram.telefone || 'vinculado'})</>}.
             </p>
           )}

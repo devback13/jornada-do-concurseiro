@@ -223,7 +223,10 @@ export default function Configuracoes({ user, onUserUpdated }) {
 
   const runNow = () => run('mon', async () => {
     const r = await api.runMonitor();
-    toast(`${r.verificados} página(s) verificada(s), ${r.alterados} com alteração.`, { type: r.alterados ? 'warning' : 'success' });
+    toast(
+      `${r.verificados} página(s) verificada(s) em lote único (${r.alterados} com alteração · ${r.requisicoesIa || 0} req. à IA).`,
+      { type: r.alterados ? 'warning' : 'success' },
+    );
     window.dispatchEvent(new Event('jc:notificacoes'));
     window.dispatchEvent(new Event('jc:refresh'));
     reload();
