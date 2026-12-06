@@ -19,8 +19,8 @@ export default function EditarConcurso({ id }) {
   const save = async (data) => {
     setSaving(true);
     try {
-      // Provas são editadas na aba própria; não as enviamos aqui para evitar sobrescrita.
-      const { provas, monitor, ...rest } = data;
+      // Provas, monitor e conteúdo verticalizado são gerenciados em suas abas próprias; não os sobrescrevemos aqui.
+      const { provas, monitor, conteudoProgramatico, ...rest } = data;
       await api.updateConcurso(id, rest);
       toast('Alterações salvas.');
       navigate(`/concurso/${id}`, { replace: true });

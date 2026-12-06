@@ -258,6 +258,41 @@ const GABARITO_SCHEMA = {
   required: ['respostas', 'observacao'],
 };
 
+const CONTEUDO_SCHEMA = {
+  type: 'object',
+  properties: {
+    cargos: {
+      type: 'array',
+      description: 'Lista do conteúdo programático verticalizado agrupado por cargo.',
+      items: {
+        type: 'object',
+        properties: {
+          cargo: str('Nome completo do cargo exatamente como informado pelo usuário ou no edital.'),
+          disciplinas: {
+            type: 'array',
+            description: 'Todas as disciplinas aplicáveis ao cargo (Conhecimentos Básicos/Gerais e Conhecimentos Específicos).',
+            items: {
+              type: 'object',
+              properties: {
+                nome: str('Nome da disciplina ou área temática (ex.: Língua Portuguesa, Direito Constitucional, Conhecimentos Específicos).'),
+                topicos: {
+                  type: 'array',
+                  description: 'Lista verticalizada de tópicos individuais desta disciplina (um único tópico/subitem por item da lista, preservando a numeração do edital quando houver).',
+                  items: { type: 'string' },
+                },
+              },
+              required: ['nome', 'topicos'],
+            },
+          },
+        },
+        required: ['cargo', 'disciplinas'],
+      },
+    },
+    observacao: str('Breve observação caso algum cargo não tenha sido encontrado ou se os conhecimentos básicos foram consolidados.'),
+  },
+  required: ['cargos', 'observacao'],
+};
+
 const SYSTEM_EDITAL = `Você é um especialista em concursos públicos brasileiros. Leia o edital (ou página) fornecido e extraia com precisão as informações solicitadas.
 Regras:
 - Responda SOMENTE com dados presentes no material; nunca invente. Quando algo não constar, use string vazia "", 0 ou lista vazia.
@@ -267,6 +302,16 @@ Regras:
 - Escreva em português do Brasil.`;
 
 const SYSTEM_GABARITO = 'Você é um leitor óptico e extrator especialista em gabaritos e cartões-resposta de concursos públicos brasileiros. Extraia com exatidão o número de cada questão e a alternativa marcada.';
+
+const SYSTEM_CONTEUDO = `Você é um especialista em editais de concursos públicos brasileiros e criação de editais verticalizados.
+Sua missão é localizar todo o Conteúdo Programático no documento fornecido para os cargos solicitados pelo candidato e devolver um edital verticalizado completo.
+Regras obrigatórias:
+- Inclua TANTO as disciplinas de Conhecimentos Básicos/Gerais/Comuns aplicáveis ao cargo quanto as disciplinas de Conhecimentos Específicos do cargo.
+- Separe por disciplina na ordem em que aparecem no edital.
+- VERTICALIZE os tópicos dentro de cada disciplina: quebre cada item e subitem numerado (1, 1.1, 1.2, 2...) ou tópico separado por ponto/ponto e vírgula em um item individual da lista "topicos" (um tópico por linha).
+- Preserve a numeração original do edital quando existir (ex.: "1. Compreensão e interpretação de textos de gêneros variados.") e JAMAIS resuma ou omita tópicos do conteúdo programático.
+- Se não houver conteúdo programático no material fornecido para um cargo, retorne lista de disciplinas vazia [] para esse cargo e explique em "observacao".
+- Escreva em português do Brasil.`;
 
 const SYSTEM_MONITOR = 'Você ajuda concurseiros a acompanhar páginas de concursos públicos. Responda em português, em no máximo 2 frases objetivas, destacando o que importa ao candidato (novos editais, retificações, prorrogações, resultados, locais de prova). Ignore mudanças irrelevantes de layout.';
 
@@ -511,6 +556,8 @@ async function toGeminiParts(ai, items, model = '') {
   for (const item of items) {
     if (item.kind === 'text') {
       parts.push({ type: 'text', text: item.text });
+    } else if (item.kind === 'file_ref' && item.uri) {
+      parts.push({ type: 'document', uri: item.uri, mime_type: item.mimeType || 'application/pdf' });
     } else if (item.kind === 'pdf') {
       if (item.buffer.length <= INLINE_LIMIT) {
         parts.push({ type: 'document', data: item.buffer.toString('base64'), mime_type: 'application/pdf' });
@@ -524,6 +571,7 @@ async function toGeminiParts(ai, items, model = '') {
             }),
             model,
           );
+          item.uploadedRef = { provider: 'gemini', uri: uploaded.uri, mimeType: uploaded.mimeType || 'application/pdf' };
           parts.push({ type: 'document', uri: uploaded.uri, mime_type: uploaded.mimeType || 'application/pdf' });
         } catch (err) {
           const formatted = buildGeminiError(err, { model, stage: 'o envio do PDF' });
@@ -693,6 +741,8 @@ async function toOpenAiContent(apiKey, items) {
   for (const item of items) {
     if (item.kind === 'text') {
       content.push({ type: 'input_text', text: item.text });
+    } else if (item.kind === 'file_ref' && item.fileId) {
+      content.push({ type: 'input_file', file_id: item.fileId });
     } else if (item.kind === 'pdf') {
       const filename = item.filename || 'documento.pdf';
       if (item.buffer.length <= INLINE_LIMIT) {
@@ -706,6 +756,7 @@ async function toOpenAiContent(apiKey, items) {
         form.append('purpose', 'user_data');
         form.append('file', new Blob([item.buffer], { type: 'application/pdf' }), filename);
         const uploaded = await openAiFetch(apiKey, '/files', { method: 'POST', body: form }, 60_000);
+        item.uploadedRef = { provider: 'openai', fileId: uploaded.id };
         content.push({ type: 'input_file', file_id: uploaded.id });
       }
     } else if (item.kind === 'image') {
@@ -942,11 +993,11 @@ async function dispatchText(cfg, opts) {
 // ---------------------------------------------------------------------------
 // 1. Extração de Editais
 // ---------------------------------------------------------------------------
-function finalizeEditalData(output, { url = '', fontes = [], model = DEFAULT_MODEL, provider = 'gemini' } = {}) {
+function finalizeEditalData(output, { url = '', fontes = [], model = DEFAULT_MODEL, provider = 'gemini', fileRef = null } = {}) {
   const data = parseJsonResult(output);
   if (!data.url && url && fontes.includes('pagina')) data.url = url;
   if (!data.editalUrl && url && fontes.includes('pdf-url')) data.editalUrl = url;
-  return { status: 'completed', data, fontes, model, provider };
+  return { status: 'completed', data, fontes, model, provider, ...(fileRef ? { fileRef } : {}) };
 }
 
 export async function extractEdital(input, userId = null) {
@@ -1014,8 +1065,10 @@ export async function extractEdital(input, userId = null) {
     schemaName: 'extrair_edital',
   });
 
+  const fileRef = items.find((it) => it.uploadedRef)?.uploadedRef || null;
+
   if (res.status === 'completed') {
-    return finalizeEditalData(res.output, { url: input.url, fontes, model: res.model || cfg.model, provider: cfg.provider });
+    return finalizeEditalData(res.output, { url: input.url, fontes, model: res.model || cfg.model, provider: cfg.provider, fileRef });
   }
   return {
     status: res.status || 'in_progress',
@@ -1024,6 +1077,7 @@ export async function extractEdital(input, userId = null) {
     model: res.model || cfg.model,
     provider: cfg.provider,
     url: input.url || '',
+    ...(fileRef ? { fileRef } : {}),
   };
 }
 
@@ -1033,6 +1087,175 @@ export async function getEditalJobStatus(jobId, { url = '', fontes = [], userId 
   const res = await dispatchPoll(cfg, rawId);
   if (res.status === 'completed') {
     return finalizeEditalData(res.output, { url, fontes, model: res.model || cfg.model, provider });
+  }
+  return { status: res.status || 'in_progress', jobId, provider };
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Extração de Conteúdo Programático Verticalizado
+// ---------------------------------------------------------------------------
+function cvUid(prefix = 'cv') {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function finalizeConteudoData(output, { cargosSolicitados = [], model = DEFAULT_MODEL, provider = 'gemini' } = {}) {
+  const parsed = parseJsonResult(output, 'A IA não conseguiu estruturar o conteúdo programático retornado.');
+  const rawCargos = Array.isArray(parsed?.cargos) ? parsed.cargos : [];
+  let totalDisciplinas = 0;
+  let totalTopicos = 0;
+
+  const cargos = rawCargos.map((cg, cIdx) => {
+    const nomeCargo = String(cg?.cargo || cargosSolicitados[cIdx] || 'Conteúdo Geral').trim() || 'Conteúdo Geral';
+    const rawDiscs = Array.isArray(cg?.disciplinas) ? cg.disciplinas : [];
+    const disciplinas = [];
+
+    for (const d of rawDiscs) {
+      const nomeDisc = String(d?.nome || '').trim();
+      if (!nomeDisc) continue;
+      const rawTopicos = Array.isArray(d?.topicos) ? d.topicos : [];
+      const topicos = [];
+      let prevText = '';
+
+      for (const item of rawTopicos) {
+        const lines = String(item || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        for (const line of lines) {
+          if (line === prevText) continue;
+          prevText = line;
+          topicos.push({ id: cvUid('tp'), texto: line, estudado: false });
+        }
+      }
+
+      if (!topicos.length) continue;
+      totalDisciplinas += 1;
+      totalTopicos += topicos.length;
+      disciplinas.push({ id: cvUid('dc'), nome: nomeDisc, topicos });
+    }
+
+    return {
+      id: cvUid('cg'),
+      cargo: nomeCargo,
+      disciplinas,
+    };
+  }).filter((cg) => cg.disciplinas.length > 0);
+
+  return {
+    status: 'completed',
+    conteudoProgramatico: {
+      atualizadoEm: new Date().toISOString(),
+      origem: 'ia',
+      modelo: model,
+      provedor: provider,
+      observacao: String(parsed?.observacao || '').trim(),
+      cargos,
+    },
+    totalDisciplinas,
+    totalTopicos,
+    model,
+    provider,
+  };
+}
+
+export async function extractConteudo(input, userId = null) {
+  const cfg = await requireProviderConfig(userId);
+  const items = [];
+
+  if (input.fileRef && input.fileRef.provider === cfg.provider) {
+    if ((cfg.provider === 'gemini' && input.fileRef.uri) || (cfg.provider === 'openai' && input.fileRef.fileId)) {
+      items.push({ kind: 'file_ref', ...input.fileRef });
+    }
+  } else if (input.fileRef && !input.fileBuffer && !input.fileBase64 && !input.url && !input.text?.trim()) {
+    const err = new Error('FILE_REF_MISMATCH: Reenvie o arquivo para este provedor de IA.');
+    err.status = 400;
+    throw err;
+  }
+
+  if (!items.length && (input.fileBuffer || input.fileBase64)) {
+    const buffer = input.fileBuffer || Buffer.from(input.fileBase64, 'base64');
+    const mime = input.mimeType || 'application/pdf';
+    if (mime === 'application/pdf') {
+      items.push({ kind: 'pdf', buffer, filename: 'edital.pdf' });
+    } else {
+      items.push({ kind: 'text', text: `Conteúdo do arquivo enviado:\n${buffer.toString('utf8').slice(0, 400_000)}` });
+    }
+  }
+
+  if (!items.length && input.url) {
+    const page = await fetchPage(input.url, { maxBytes: 40 * 1024 * 1024 });
+    if (page.isPdf) {
+      items.push({ kind: 'pdf', buffer: page.buffer, filename: 'edital.pdf' });
+    } else {
+      const text = htmlToText(page.body);
+      items.push({ kind: 'text', text: `Página do concurso (${input.url}):\n${text.slice(0, 200_000)}` });
+      const links = extractLinks(page.body, page.finalUrl);
+      const edital = links.find((l) => /\.pdf(\?|$)/i.test(l.href) && /edital|abertura|conteudo|programatico/i.test(`${l.text} ${l.href}`) && !/retifica/i.test(`${l.text} ${l.href}`))
+        || links.find((l) => /\.pdf(\?|$)/i.test(l.href) && /edital/i.test(`${l.text} ${l.href}`));
+      if (edital) {
+        try {
+          const pdf = await fetchPage(edital.href, { maxBytes: 40 * 1024 * 1024 });
+          if (pdf.isPdf) items.push({ kind: 'pdf', buffer: pdf.buffer, filename: 'edital-linkado.pdf' });
+        } catch { /* segue apenas com o texto da página */ }
+      }
+    }
+  }
+
+  if (input.text?.trim()) {
+    items.push({ kind: 'text', text: `Conteúdo programático / texto informado pelo usuário:\n${input.text.slice(0, 400_000)}` });
+  }
+
+  if (!items.length) {
+    const err = new Error('Envie o arquivo do edital (PDF/TXT/HTML), informe a URL ou cole o conteúdo programático.');
+    err.status = 400;
+    throw err;
+  }
+
+  const cargosSolicitados = (Array.isArray(input.cargos) ? input.cargos : [])
+    .map((c) => String(typeof c === 'string' ? c : c?.nome || '').trim())
+    .filter(Boolean);
+  const disciplinasRef = (Array.isArray(input.disciplinasRef) ? input.disciplinasRef : [])
+    .map((d) => String(d || '').trim())
+    .filter(Boolean)
+    .slice(0, 35);
+
+  const contexto = [
+    input.orgao ? `Concurso / Órgão: ${input.orgao}` : '',
+    cargosSolicitados.length
+      ? `Cargos confirmados pelo candidato para extração do conteúdo programático:\n${cargosSolicitados.map((c) => `- ${c}`).join('\n')}`
+      : 'Nenhum cargo específico informado; extraia o conteúdo programático geral/principal do edital.',
+    disciplinasRef.length
+      ? `Disciplinas esperadas de referência (verifique se constam nos conhecimentos básicos e específicos): ${disciplinasRef.join(', ')}`
+      : '',
+  ].filter(Boolean).join('\n\n');
+
+  items.push({
+    kind: 'text',
+    text: `Extraia e verticalize integralmente o conteúdo programático do edital para os cargos solicitados, separando por disciplina e colocando cada tópico em um item individual da lista.\n\n${contexto}`,
+  });
+
+  const res = await dispatchStructured(cfg, {
+    system: SYSTEM_CONTEUDO,
+    items,
+    schema: CONTEUDO_SCHEMA,
+    schemaName: 'extrair_conteudo_programatico',
+  });
+
+  if (res.status === 'completed') {
+    return finalizeConteudoData(res.output, { cargosSolicitados, model: res.model || cfg.model, provider: cfg.provider });
+  }
+  return {
+    status: res.status || 'in_progress',
+    jobId: res.jobId,
+    cargosSolicitados,
+    model: res.model || cfg.model,
+    provider: cfg.provider,
+  };
+}
+
+export async function getConteudoJobStatus(jobId, { cargos = [], userId = null } = {}) {
+  const { provider, rawId } = parseJobId(jobId);
+  const cfg = await requireProviderConfig(userId, provider);
+  const res = await dispatchPoll(cfg, rawId);
+  if (res.status === 'completed') {
+    return finalizeConteudoData(res.output, { cargosSolicitados: cargos, model: res.model || cfg.model, provider });
   }
   return { status: res.status || 'in_progress', jobId, provider };
 }

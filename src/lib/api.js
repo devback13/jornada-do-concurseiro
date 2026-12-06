@@ -110,7 +110,8 @@ export const api = {
   extrair: async (payload) => {
     const start = await request('POST', '/api/ia/extrair', payload);
     if (start?.status === 'completed' || start?.data) return start;
-    return pollUntilDone(() => request('POST', `/api/ia/status/${encodeURIComponent(start.jobId)}`, { url: start.url || payload.url || '', fontes: start.fontes || [] }));
+    const done = await pollUntilDone(() => request('POST', `/api/ia/status/${encodeURIComponent(start.jobId)}`, { url: start.url || payload.url || '', fontes: start.fontes || [] }));
+    return start?.fileRef ? { ...done, fileRef: start.fileRef } : done;
   },
   extrairArquivo: async (file, url = '') => {
     const mime = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'text/plain');
@@ -118,7 +119,33 @@ export const api = {
     if (url) headers['X-Concurso-Url'] = encodeURIComponent(url);
     const start = await requestBinary('/api/ia/extrair-arquivo', file, headers);
     if (start?.status === 'completed' || start?.data) return start;
-    return pollUntilDone(() => request('POST', `/api/ia/status/${encodeURIComponent(start.jobId)}`, { url: start.url || url || '', fontes: start.fontes || [] }));
+    const done = await pollUntilDone(() => request('POST', `/api/ia/status/${encodeURIComponent(start.jobId)}`, { url: start.url || url || '', fontes: start.fontes || [] }));
+    return start?.fileRef ? { ...done, fileRef: start.fileRef } : done;
+  },
+  extrairConteudo: async (payload) => {
+    const start = await request('POST', '/api/ia/extrair-conteudo', payload);
+    if (start?.status === 'completed' || start?.conteudoProgramatico) return start;
+    return pollUntilDone(() => request('POST', `/api/ia/conteudo-status/${encodeURIComponent(start.jobId)}`, {
+      cargos: start.cargosSolicitados || payload.cargos || [],
+    }));
+  },
+  extrairConteudoArquivo: async (file, meta = {}) => {
+    const mime = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'text/plain');
+    const compactMeta = {
+      url: meta.url || '',
+      orgao: String(meta.orgao || '').slice(0, 120),
+      cargos: (Array.isArray(meta.cargos) ? meta.cargos : []).map((c) => String(c || '').slice(0, 120)),
+      disciplinasRef: (Array.isArray(meta.disciplinasRef) ? meta.disciplinasRef : []).map((d) => String(d || '').slice(0, 80)).slice(0, 35),
+    };
+    const headers = {
+      'X-File-Mime': encodeURIComponent(mime),
+      'X-Conteudo-Meta': encodeURIComponent(JSON.stringify(compactMeta)),
+    };
+    const start = await requestBinary('/api/ia/extrair-conteudo-arquivo', file, headers);
+    if (start?.status === 'completed' || start?.conteudoProgramatico) return start;
+    return pollUntilDone(() => request('POST', `/api/ia/conteudo-status/${encodeURIComponent(start.jobId)}`, {
+      cargos: start.cargosSolicitados || compactMeta.cargos || [],
+    }));
   },
   extrairGabarito: async (payload) => {
     const start = await request('POST', '/api/ia/extrair-gabarito', payload);

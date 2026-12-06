@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Pencil, Trash2, Star, ExternalLink, LayoutDashboard, ClipboardList, Radar, CheckCircle2, Archive, ArchiveRestore, MoreHorizontal, Sparkles, FileText } from 'lucide-react';
+import { ArrowLeft, Pencil, Trash2, Star, ExternalLink, LayoutDashboard, ClipboardList, BookOpenCheck, Radar, CheckCircle2, Archive, ArchiveRestore, MoreHorizontal, Sparkles, FileText } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { navigate } from '../lib/router.js';
 import { getStatus, initials, hueFor, daysUntil, relDays } from '../lib/format.js';
+import { calcularProgressoGeral } from '../lib/conteudo.js';
 import { Badge, Spinner, Tabs, ConfirmDialog, EmptyState, useToast } from '../components/ui.jsx';
 import OverviewTab from '../components/OverviewTab.jsx';
 import ProvasTab from '../components/ProvasTab.jsx';
+import ConteudoTab from '../components/ConteudoTab.jsx';
 import MonitorTab from '../components/MonitorTab.jsx';
 
 export default function ConcursoDetail({ id, tab = 'geral' }) {
@@ -52,6 +54,7 @@ export default function ConcursoDetail({ id, tab = 'geral' }) {
   const prova = daysUntil(c.dataProva);
   const setTab = (t) => navigate(`/concurso/${id}?aba=${t}`, { replace: true });
   const pendentes = c.monitor?.alteracoesNaoVistas || 0;
+  const progConteudo = calcularProgressoGeral(c.conteudoProgramatico);
 
   return (
     <div className="detail">
@@ -96,13 +99,15 @@ export default function ConcursoDetail({ id, tab = 'geral' }) {
       <Tabs value={tab} onChange={setTab} tabs={[
         { value: 'geral', label: 'Visão geral', icon: LayoutDashboard },
         { value: 'provas', label: 'Provas e gabaritos', icon: ClipboardList, badge: c.provas?.length || 0 },
+        { value: 'conteudo', label: 'Conteúdo verticalizado', icon: BookOpenCheck, badge: progConteudo.totalTopicos > 0 ? `${Math.round(progConteudo.percentual * 100)}%` : 0 },
         { value: 'monitor', label: 'Monitoramento', icon: Radar, badge: pendentes },
       ]} />
 
       <div className="tab-panel">
         {tab === 'provas' && <ProvasTab concurso={c} onSave={(provas) => update({ provas })} />}
+        {tab === 'conteudo' && <ConteudoTab concurso={c} onSave={(conteudoProgramatico) => update({ conteudoProgramatico })} />}
         {tab === 'monitor' && <MonitorTab concurso={c} setConcurso={setC} />}
-        {(tab === 'geral' || !['provas', 'monitor'].includes(tab)) && <OverviewTab c={c} onUpdate={update} />}
+        {(tab === 'geral' || !['provas', 'conteudo', 'monitor'].includes(tab)) && <OverviewTab c={c} onUpdate={update} />}
       </div>
 
       <ConfirmDialog open={confirmDel} danger title="Excluir concurso?" confirmLabel="Excluir"

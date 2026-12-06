@@ -3,6 +3,7 @@ import { Building2, CalendarDays, Briefcase, Gift, ListChecks, CalendarClock, St
 import { Field, TagInput, Segmented } from './ui.jsx';
 import { BANCAS, UFS, TURNOS, ESCOLARIDADES } from '../lib/format.js';
 import { totalQuestoes } from '../lib/scoring.js';
+import { filterProvasForCargos } from '../lib/conteudo.js';
 
 export const EMPTY_CONCURSO = {
   orgao: '', sigla: '', banca: '', numeroEdital: '', url: '', editalUrl: '',
@@ -34,15 +35,18 @@ function Section({ icon: Icon, title, desc, children, action }) {
   );
 }
 
-function RowList({ items, onChange, empty, render, newItem, addLabel }) {
+function RowList({ items, onChange, empty, render, newItem, addLabel, renderItemHead, getItemClass }) {
   const update = (i, patch) => onChange(items.map((it, j) => (j === i ? { ...it, ...patch } : it)));
   const remove = (i) => onChange(items.filter((_, j) => j !== i));
   return (
     <div className="rowlist">
       {items.length === 0 && <p className="muted small rowlist-empty">{empty}</p>}
       {items.map((it, i) => (
-        <div className="rowlist-item" key={i}>
-          <div className="rowlist-fields">{render(it, (p) => update(i, p), i)}</div>
+        <div className={`rowlist-item ${getItemClass ? getItemClass(it, i) : ''}`} key={i}>
+          <div className="rowlist-fields">
+            {renderItemHead && renderItemHead(it, (p) => update(i, p), i)}
+            {render(it, (p) => update(i, p), i)}
+          </div>
           <button type="button" className="icon-btn danger" onClick={() => remove(i)} aria-label="Remover"><Trash2 size={17} /></button>
         </div>
       ))}
@@ -51,10 +55,21 @@ function RowList({ items, onChange, empty, render, newItem, addLabel }) {
   );
 }
 
-export default function ConcursoForm({ initial, onSubmit, onCancel, submitLabel = 'Salvar concurso', saving, showProvas }) {
+export default function ConcursoForm({ initial, onSubmit, onCancel, submitLabel = 'Salvar concurso', saving, showProvas, confirmCargos = false }) {
   const [f, setF] = useState(() => ({ ...EMPTY_CONCURSO, ...initial }));
   const [errors, setErrors] = useState({});
   const set = (k) => (v) => setF((s) => ({ ...s, [k]: v?.target ? v.target.value : v }));
+
+  const validCargos = f.cargos.filter((c) => c.nome?.trim());
+  const selectedCargos = validCargos.filter((c) => c.selecionado !== false);
+  const visibleProvas = confirmCargos && selectedCargos.length
+    ? filterProvasForCargos(f.provas || [], selectedCargos, validCargos)
+    : (f.provas || []);
+
+  const toggleAllCargos = (checked) => {
+    setF((s) => ({ ...s, cargos: s.cargos.map((c) => ({ ...c, selecionado: checked })) }));
+    if (checked && errors.cargos) setErrors((er) => ({ ...er, cargos: '' }));
+  };
 
   const submit = (e) => {
     e.preventDefault();
@@ -62,15 +77,25 @@ export default function ConcursoForm({ initial, onSubmit, onCancel, submitLabel 
     if (!f.orgao.trim()) errs.orgao = 'Informe o nome do órgão.';
     if (f.url) { try { new URL(f.url); } catch { errs.url = 'Informe uma URL completa, começando com https://'; } }
     if (f.inscricaoInicio && f.inscricaoFim && f.inscricaoFim < f.inscricaoInicio) errs.inscricaoFim = 'O término deve ser após o início.';
+    if (confirmCargos && validCargos.length > 0 && selectedCargos.length === 0) {
+      errs.cargos = 'Selecione e confirme pelo menos um cargo de interesse antes de salvar.';
+    }
     setErrors(errs);
     if (Object.keys(errs).length) {
       document.querySelector('.field-error')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
     }
+    const cargosToSave = (confirmCargos && validCargos.length ? selectedCargos : validCargos)
+      .map(({ selecionado, ...rest }) => ({ ...rest, salario: parseMoney(rest.salario) }));
+    const provasToSave = confirmCargos && validCargos.length
+      ? filterProvasForCargos(f.provas || [], selectedCargos, validCargos)
+      : (f.provas || []);
     onSubmit({
       ...f,
       orgao: f.orgao.trim(),
-      cargos: f.cargos.filter((c) => c.nome?.trim()).map((c) => ({ ...c, salario: parseMoney(c.salario) })),
+      cargoInteresse: f.cargoInteresse || (cargosToSave.length === 1 ? cargosToSave[0].nome : ''),
+      cargos: cargosToSave,
+      provas: provasToSave,
       estruturaProva: f.estruturaProva.filter((x) => x.etapa?.trim()),
       cronograma: f.cronograma.filter((x) => x.evento?.trim()),
     });
@@ -125,8 +150,42 @@ export default function ConcursoForm({ initial, onSubmit, onCancel, submitLabel 
         </div>
       </Section>
 
-      <Section icon={Briefcase} title="Cargos e salários" desc="Inclua os cargos de interesse com vagas e remuneração.">
-        <RowList items={f.cargos} onChange={set('cargos')} newItem={EMPTY_CARGO} addLabel="Adicionar cargo" empty="Nenhum cargo cadastrado."
+      <Section icon={Briefcase} title="Cargos e salários" desc={confirmCargos ? 'Selecione e confirme os cargos que você vai prestar para gerar o Conteúdo Verticalizado.' : 'Inclua os cargos de interesse com vagas e remuneração.'}>
+        {confirmCargos && validCargos.length > 0 && (
+          <div className="cargo-confirm-bar">
+            <div>
+              <strong>{selectedCargos.length} de {validCargos.length} cargo(s) confirmado(s)</strong>
+              <span className="muted small"> Apenas os cargos marcados serão salvos e usados pela IA para gerar o Conteúdo Verticalizado.</span>
+            </div>
+            {validCargos.length > 1 && (
+              <div className="row gap-sm">
+                <button type="button" className="btn btn-outline btn-sm" onClick={() => toggleAllCargos(true)}>Selecionar todos</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => toggleAllCargos(false)}>Limpar seleção</button>
+              </div>
+            )}
+          </div>
+        )}
+        {errors.cargos && <span className="field-error" style={{ display: 'block', marginBottom: '.65rem' }}>{errors.cargos}</span>}
+        <RowList
+          items={f.cargos}
+          onChange={set('cargos')}
+          newItem={confirmCargos ? { ...EMPTY_CARGO, selecionado: true } : EMPTY_CARGO}
+          addLabel="Adicionar cargo"
+          empty="Nenhum cargo cadastrado."
+          getItemClass={confirmCargos ? (c) => (c.selecionado !== false ? 'is-selected' : 'is-unselected') : undefined}
+          renderItemHead={confirmCargos ? (c, up) => (
+            <label className="cargo-select-head">
+              <input
+                type="checkbox"
+                checked={c.selecionado !== false}
+                onChange={(e) => {
+                  up({ selecionado: e.target.checked });
+                  if (e.target.checked && errors.cargos) setErrors((er) => ({ ...er, cargos: '' }));
+                }}
+              />
+              <span>{c.selecionado !== false ? 'Cargo confirmado para meus estudos e Conteúdo Verticalizado' : 'Marcar este cargo'}</span>
+            </label>
+          ) : undefined}
           render={(c, up) => (
             <div className="grid-form cargo-row">
               <Field label="Cargo" className="span-2"><input value={c.nome} onChange={(e) => up({ nome: e.target.value })} placeholder="Ex.: Analista Judiciário – Área Administrativa" /></Field>
@@ -170,15 +229,15 @@ export default function ConcursoForm({ initial, onSubmit, onCancel, submitLabel 
           )} />
       </Section>
 
-      {showProvas && f.provas?.length > 0 && (
+      {showProvas && visibleProvas.length > 0 && (
         <Section icon={ClipboardList} title="Provas identificadas" desc="Serão criadas com as disciplinas, questões e pesos. Você poderá ajustar depois, na aba Provas e gabaritos.">
           <ul className="provas-preview">
-            {f.provas.map((p, i) => (
+            {visibleProvas.map((p, i) => (
               <li key={i}>
                 <div className="pp-head">
                   <strong>{p.nome || `Prova ${i + 1}`}</strong>
                   <span className="muted small">{p.cargo} · {totalQuestoes(p)} {p.tipoQuestao === 'certo_errado' ? 'itens C/E' : 'questões'}</span>
-                  <button type="button" className="icon-btn danger sm" aria-label="Remover prova" onClick={() => set('provas')(f.provas.filter((_, j) => j !== i))}><Trash2 size={15} /></button>
+                  <button type="button" className="icon-btn danger sm" aria-label="Remover prova" onClick={() => set('provas')(f.provas.filter((x) => x !== p))}><Trash2 size={15} /></button>
                 </div>
                 <div className="pp-disc">
                   {(p.disciplinas || []).map((d, j) => <span key={j} className="chip">{d.nome} · {d.qtdQuestoes}q · peso {d.peso}</span>)}

@@ -16,6 +16,8 @@ import {
 import {
   extractEdital,
   getEditalJobStatus,
+  extractConteudo,
+  getConteudoJobStatus,
   extractGabarito,
   getGabaritoJobStatus,
   getAllProvidersConfig,
@@ -177,7 +179,7 @@ app.get('/api/monitor/executar', wrap(async (req, res) => {
 const ALLOWED = [
   'orgao', 'sigla', 'banca', 'url', 'editalUrl', 'numeroEdital', 'cidades', 'uf', 'inscricaoInicio', 'inscricaoFim',
   'taxaInscricao', 'dataProva', 'turnoProva', 'horarioProva', 'cargos', 'beneficios', 'estruturaProva', 'cronograma',
-  'provas', 'observacoes', 'resumo', 'origem', 'favorito', 'inscrito', 'arquivado', 'cargoInteresse', 'cor', 'anotacoes',
+  'provas', 'conteudoProgramatico', 'observacoes', 'resumo', 'origem', 'favorito', 'inscrito', 'arquivado', 'cargoInteresse', 'cor', 'anotacoes',
 ];
 const pick = (body) => Object.fromEntries(Object.entries(body || {}).filter(([k]) => ALLOWED.includes(k)));
 
@@ -311,6 +313,43 @@ app.post(
 app.post('/api/ia/status/:id', requireAuth, wrap(async (req, res) => {
   const { url = '', fontes = [] } = req.body || {};
   res.json(await getEditalJobStatus(req.params.id, { url, fontes, userId: req.user.id }));
+}));
+
+app.post('/api/ia/extrair-conteudo', requireAuth, wrap(async (req, res) => {
+  const result = await extractConteudo(req.body || {}, req.user.id);
+  res.status(result.status === 'completed' ? 200 : 202).json(result);
+}));
+
+app.post(
+  '/api/ia/extrair-conteudo-arquivo',
+  requireAuth,
+  express.raw({ type: ['application/pdf', 'text/plain', 'text/html', 'application/octet-stream'], limit: '45mb' }),
+  wrap(async (req, res) => {
+    const fileBuffer = Buffer.isBuffer(req.body) && req.body.length ? req.body : null;
+    const mimeType = req.headers['x-file-mime'] ? decodeURIComponent(String(req.headers['x-file-mime'])) : (req.headers['content-type'] || 'application/pdf').split(';')[0];
+    let meta = {};
+    if (req.headers['x-conteudo-meta']) {
+      try {
+        meta = JSON.parse(decodeURIComponent(String(req.headers['x-conteudo-meta'])));
+      } catch {
+        throw Object.assign(new Error('Metadados do conteúdo inválidos.'), { status: 400 });
+      }
+    }
+    const result = await extractConteudo({
+      fileBuffer,
+      mimeType,
+      url: meta.url?.trim() || undefined,
+      orgao: meta.orgao || '',
+      cargos: Array.isArray(meta.cargos) ? meta.cargos : [],
+      disciplinasRef: Array.isArray(meta.disciplinasRef) ? meta.disciplinasRef : [],
+    }, req.user.id);
+    res.status(result.status === 'completed' ? 200 : 202).json(result);
+  }),
+);
+
+app.post('/api/ia/conteudo-status/:id', requireAuth, wrap(async (req, res) => {
+  const cargos = Array.isArray(req.body?.cargos) ? req.body.cargos : [];
+  res.json(await getConteudoJobStatus(req.params.id, { cargos, userId: req.user.id }));
 }));
 
 app.post('/api/ia/extrair-gabarito', requireAuth, wrap(async (req, res) => {

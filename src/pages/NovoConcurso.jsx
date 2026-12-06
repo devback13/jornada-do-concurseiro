@@ -62,7 +62,7 @@ function AIImport({ onResult }) {
         }
         r = await api.extrair(payload);
       }
-      onResult(r);
+      onResult(r, { file, url: url.trim(), text: text.trim() });
     } catch (e) {
       setError(e.message);
     } finally {
@@ -161,6 +161,7 @@ function AIImport({ onResult }) {
 
 function normalizeExtraction(d) {
   const iso = (s) => (/^\d{4}-\d{2}-\d{2}$/.test(s || '') ? s : '');
+  const rawCargos = d.cargos || [];
   return {
     ...EMPTY_CONCURSO,
     ...d,
@@ -168,7 +169,7 @@ function normalizeExtraction(d) {
     inscricaoFim: iso(d.inscricaoFim),
     dataProva: iso(d.dataProva),
     cidades: d.cidades || [],
-    cargos: (d.cargos || []).map((c) => ({ ...c, salario: c.salario || '' })),
+    cargos: rawCargos.map((c) => ({ ...c, salario: c.salario || '', selecionado: rawCargos.length === 1 })),
     beneficios: d.beneficios || [],
     estruturaProva: d.estruturaProva || [],
     cronograma: d.cronograma || [],
@@ -183,18 +184,108 @@ function normalizeExtraction(d) {
 }
 
 export default function NovoConcurso({ modo }) {
+  const { config } = useConfig();
   const [extracted, setExtracted] = useState(null);
+  const [editalSource, setEditalSource] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [generatingConteudo, setGeneratingConteudo] = useState(null);
+  const skipConteudoNavRef = useRef(false);
   const toast = useToast();
 
-  useEffect(() => { setExtracted(null); }, [modo]);
+  useEffect(() => {
+    setExtracted(null);
+    setEditalSource(null);
+    setGeneratingConteudo(null);
+    skipConteudoNavRef.current = false;
+  }, [modo]);
+
+  const extractConteudoFromSource = async (concurso) => {
+    const cargosNames = (concurso.cargos || []).map((x) => x.nome).filter(Boolean);
+    const disciplinasRef = [...new Set(
+      (concurso.provas || []).flatMap((p) => (p.disciplinas || []).map((d) => d.nome)).filter(Boolean),
+    )].slice(0, 35);
+    const meta = {
+      orgao: concurso.orgao,
+      cargos: cargosNames,
+      disciplinasRef,
+      url: editalSource?.url || concurso.editalUrl || concurso.url || '',
+    };
+
+    if (editalSource?.fileRef) {
+      try {
+        return await api.extrairConteudo({
+          fileRef: editalSource.fileRef,
+          ...meta,
+          text: editalSource?.text || undefined,
+        });
+      } catch {
+        // Fallback automático caso o fileRef não esteja mais disponível ou pertença a outro provedor
+      }
+    }
+
+    if (editalSource?.file && !editalSource?.text?.trim()) {
+      return api.extrairConteudoArquivo(editalSource.file, meta);
+    }
+
+    const payload = {
+      ...meta,
+      text: editalSource?.text?.trim() || undefined,
+    };
+    if (editalSource?.file) {
+      payload.fileBase64 = await fileToBase64(editalSource.file);
+      payload.mimeType = editalSource.file.type || (editalSource.file.name.endsWith('.pdf') ? 'application/pdf' : 'text/plain');
+    }
+    return api.extrairConteudo(payload);
+  };
 
   const save = async (data, origem) => {
     setSaving(true);
     try {
       const c = await api.createConcurso({ ...data, origem });
-      toast(`${c.sigla || c.orgao} foi adicionado à sua jornada.`, { title: 'Concurso cadastrado' });
-      navigate(`/concurso/${c.id}`, { replace: true });
+      const hasSource = Boolean(
+        origem === 'ia' && (editalSource?.file || editalSource?.url || editalSource?.text || editalSource?.fileRef || data.editalUrl || data.url),
+      );
+
+      if (!hasSource) {
+        toast(`${c.sigla || c.orgao} foi adicionado à sua jornada.`, { title: 'Concurso cadastrado' });
+        navigate(`/concurso/${c.id}`, { replace: true });
+        return;
+      }
+
+      skipConteudoNavRef.current = false;
+      setGeneratingConteudo({
+        concursoId: c.id,
+        orgao: c.sigla || c.orgao,
+        cargos: (c.cargos || []).map((x) => x.nome).filter(Boolean),
+      });
+
+      try {
+        const res = await extractConteudoFromSource(c);
+        if (res?.totalTopicos > 0 && res?.conteudoProgramatico) {
+          await api.updateConcurso(c.id, { conteudoProgramatico: res.conteudoProgramatico });
+          toast(
+            `${c.sigla || c.orgao} salvo com ${res.totalDisciplinas} disciplina(s) e ${res.totalTopicos} tópico(s) verticalizados.`,
+            { title: 'Conteúdo Verticalizado pronto' },
+          );
+        } else {
+          toast(
+            'Concurso cadastrado! Não encontramos o anexo do conteúdo programático neste arquivo — você pode importá-lo na aba Conteúdo verticalizado.',
+            { type: 'warning' },
+          );
+        }
+      } catch (err) {
+        toast(
+          `Concurso cadastrado! Não foi possível gerar o Conteúdo Verticalizado automaticamente (${err.message}). Você pode importá-lo na aba correspondente.`,
+          { type: 'warning', duration: 9000 },
+        );
+      } finally {
+        setGeneratingConteudo(null);
+        if (skipConteudoNavRef.current) {
+          window.dispatchEvent(new Event('jc:refresh'));
+        } else {
+          navigate(`/concurso/${c.id}?aba=conteudo`, { replace: true });
+        }
+      }
     } catch (e) {
       toast(e.message, { type: 'error' });
     } finally {
@@ -231,24 +322,48 @@ export default function NovoConcurso({ modo }) {
     return (
       <div className="narrow wide-when-form">
         <a href="#/novo" className="back-link"><ArrowLeft size={16} /> Voltar</a>
-        {!extracted ? (
+        {generatingConteudo ? (
+          <div className="card ai-loading" aria-live="polite">
+            <div className="ai-orb"><Sparkles size={34} /></div>
+            <h2>Gerando Conteúdo Verticalizado com {config?.aiProviderShortLabel || 'IA'}</h2>
+            <p className="muted">
+              Concurso <strong>{generatingConteudo.orgao}</strong> salvo! Agora estamos extraindo e verticalizando o conteúdo programático de todas as disciplinas
+              {generatingConteudo.cargos.length > 0 && <> para: <strong>{generatingConteudo.cargos.join(', ')}</strong></>}.
+            </p>
+            <button
+              type="button"
+              className="btn btn-outline mt"
+              onClick={() => {
+                skipConteudoNavRef.current = true;
+                navigate(`/concurso/${generatingConteudo.concursoId}`, { replace: true });
+              }}
+            >
+              Ir para o concurso sem aguardar
+            </button>
+          </div>
+        ) : !extracted ? (
           <>
             <h1><Sparkles size={26} className="title-icon" /> Cadastrar com IA</h1>
             <p className="muted">Envie o edital e deixe a IA fazer o trabalho pesado.</p>
-            <AIImport onResult={(r) => setExtracted(normalizeExtraction(r.data))} />
+            <AIImport
+              onResult={(r, src) => {
+                setEditalSource({ ...src, fileRef: r.fileRef || null });
+                setExtracted(normalizeExtraction(r.data));
+              }}
+            />
           </>
         ) : (
           <>
-            <h1>Revise as informações</h1>
+            <h1>Revise e confirme os cargos</h1>
             <div className="callout callout-info">
               <CheckCircle2 size={20} />
               <div>
                 <strong>Edital analisado!</strong>
-                <p>Encontramos {extracted.cargos.length} cargo(s) e {extracted.provas.length} prova(s). Confira os dados abaixo e corrija o que for necessário antes de salvar.</p>
+                <p>Encontramos {extracted.cargos.length} cargo(s) e {extracted.provas.length} prova(s). Confirme abaixo os cargos que você vai prestar para gerarmos o <strong>Conteúdo Verticalizado</strong> automaticamente ao salvar.</p>
               </div>
-              <button className="btn btn-ghost btn-sm" onClick={() => setExtracted(null)}>Analisar outro</button>
+              <button className="btn btn-ghost btn-sm" onClick={() => { setExtracted(null); setEditalSource(null); }}>Analisar outro</button>
             </div>
-            <ConcursoForm initial={extracted} showProvas saving={saving} onCancel={() => navigate('/')} onSubmit={(d) => save(d, 'ia')} />
+            <ConcursoForm initial={extracted} showProvas confirmCargos saving={saving} onCancel={() => navigate('/')} onSubmit={(d) => save(d, 'ia')} />
           </>
         )}
       </div>
