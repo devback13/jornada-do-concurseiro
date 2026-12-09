@@ -28,6 +28,15 @@ import {
 } from './ai.js';
 import { checkConcurso, runAll, startScheduler, isRunning, DEFAULT_HORARIOS } from './monitor.js';
 import { normalizePhone, getTelegramStatus, syncTelegramChat, sendTelegramTest } from './telegram.js';
+import {
+  getPublicGeminiLiveSettings,
+  testGeminiLive,
+  createTutorSession,
+  buildUpdatedLiveContext,
+  executeLiveTool,
+  finalizeTutorSession,
+} from './liveTutor.js';
+import { resolveBancaId } from '../src/lib/bancas.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 5174);
@@ -366,6 +375,81 @@ app.post('/api/ia/testar', requireAuth, wrap(async (req, res) => {
   res.json(await testAi(req.user.id, provider));
 }));
 
+// ----------------------------- Aprendizado Supervisionado (Gemini Live API) -----------------------------
+app.get('/api/live-tutor/overview', requireAuth, wrap(async (req, res) => {
+  const concursoId = req.query?.concursoId ? String(req.query.concursoId) : null;
+  const [liveConfig, flashcards, avaliacoes, sessions, usage] = await Promise.all([
+    getPublicGeminiLiveSettings(req.user.id),
+    db.listFlashcards(req.user.id, concursoId),
+    db.listAvaliacoes(req.user.id, concursoId),
+    db.listLiveSessions(req.user.id, concursoId, 25),
+    db.getLiveUsageStats(req.user.id, concursoId),
+  ]);
+  res.json({ liveConfig, flashcards, avaliacoes, sessions, usage });
+}));
+
+app.post('/api/live-tutor/testar', requireAuth, wrap(async (req, res) => {
+  res.json(await testGeminiLive(req.user.id));
+}));
+
+app.post('/api/live-tutor/session', requireAuth, wrap(async (req, res) => {
+  res.json(await createTutorSession(req.user, req.body || {}));
+}));
+
+app.post('/api/live-tutor/context', requireAuth, wrap(async (req, res) => {
+  res.json(await buildUpdatedLiveContext(req.user, req.body || {}));
+}));
+
+app.post('/api/live-tutor/tool', requireAuth, wrap(async (req, res) => {
+  res.json(await executeLiveTool(req.user, req.body || {}));
+}));
+
+app.post('/api/live-tutor/session/:id/end', requireAuth, wrap(async (req, res) => {
+  res.json(await finalizeTutorSession(req.user, req.params.id, req.body || {}));
+}));
+
+app.post('/api/live-tutor/flashcards', requireAuth, wrap(async (req, res) => {
+  const frente = String(req.body?.frente || '').trim();
+  const verso = String(req.body?.verso || '').trim();
+  if (!frente || !verso) {
+    throw Object.assign(new Error('Preencha a frente e o verso do flashcard.'), { status: 400 });
+  }
+  const card = await db.createFlashcard(req.user.id, {
+    concursoId: req.body?.concursoId ? String(req.body.concursoId) : null,
+    frente,
+    verso,
+    disciplina: String(req.body?.disciplina || 'Geral').trim(),
+    tagAssunto: String(req.body?.tagAssunto || 'Revisão').trim(),
+    banca: req.body?.banca ? resolveBancaId(req.body.banca) : '',
+    armadilhaBanca: String(req.body?.armadilhaBanca || '').trim(),
+    origem: 'manual',
+  });
+  res.status(201).json(card);
+}));
+
+app.put('/api/live-tutor/flashcards/:id', requireAuth, wrap(async (req, res) => {
+  const patch = {};
+  if (typeof req.body?.frente === 'string') patch.frente = req.body.frente.trim();
+  if (typeof req.body?.verso === 'string') patch.verso = req.body.verso.trim();
+  if (typeof req.body?.disciplina === 'string') patch.disciplina = req.body.disciplina.trim();
+  if (typeof req.body?.tagAssunto === 'string') patch.tagAssunto = req.body.tagAssunto.trim();
+  if (typeof req.body?.armadilhaBanca === 'string') patch.armadilhaBanca = req.body.armadilhaBanca.trim();
+  if (req.body?.registrarRevisao) {
+    const list = await db.listFlashcards(req.user.id, null);
+    const cur = list.find((f) => f.id === req.params.id);
+    patch.revisoes = (Number(cur?.revisoes) || 0) + 1;
+    patch.ultimaRevisaoEm = new Date().toISOString();
+  }
+  const updated = await db.updateFlashcard(req.user.id, req.params.id, patch);
+  if (!updated) return res.status(404).json({ error: 'Flashcard não encontrado.' });
+  res.json(updated);
+}));
+
+app.delete('/api/live-tutor/flashcards/:id', requireAuth, wrap(async (req, res) => {
+  const ok = await db.deleteFlashcard(req.user.id, req.params.id);
+  res.status(ok ? 204 : 404).end();
+}));
+
 // ----------------------------- Configurações -----------------------------
 function maskKey(k) {
   if (!k) return '';
@@ -402,6 +486,7 @@ async function publicSettings(userId) {
     aiProviderShortLabel: activeEntry.shortLabel,
     iaDisponivel: Boolean(activeEntry.apiKey),
     providers: publicProviders,
+    geminiLive: await getPublicGeminiLiveSettings(userId),
     telegram: await getTelegramStatus(db, userId),
     // Campos legados mantidos por compatibilidade
     chaveOrigem: activeEntry.source,
@@ -429,6 +514,18 @@ app.put('/api/config', requireAuth, wrap(async (req, res) => {
     const { settingsKey, settingsModel } = PROVIDERS[id];
     if (typeof b[settingsKey] === 'string') patch[settingsKey] = b[settingsKey].trim();
     if (typeof b[settingsModel] === 'string') patch[settingsModel] = b[settingsModel].trim();
+  }
+  if (typeof b.geminiLiveApiKey === 'string') patch.geminiLiveApiKey = b.geminiLiveApiKey.trim();
+  if (typeof b.geminiLiveUseGeminiKey === 'boolean') patch.geminiLiveUseGeminiKey = b.geminiLiveUseGeminiKey;
+  if (typeof b.geminiLiveModel === 'string') patch.geminiLiveModel = b.geminiLiveModel.trim();
+  if (typeof b.geminiLiveVoice === 'string') patch.geminiLiveVoice = b.geminiLiveVoice.trim();
+  if (b.geminiLiveMaxMinutes !== undefined) {
+    const mins = Math.min(60, Math.max(5, Math.round(Number(b.geminiLiveMaxMinutes) || 20)));
+    patch.geminiLiveMaxMinutes = mins;
+  }
+  if (b.geminiLiveIdleMinutes !== undefined) {
+    const idle = Math.min(15, Math.max(1, Math.round(Number(b.geminiLiveIdleMinutes) || 3)));
+    patch.geminiLiveIdleMinutes = idle;
   }
   if (typeof b.telegramBotToken === 'string') {
     patch.telegramBotToken = b.telegramBotToken.trim();
@@ -493,7 +590,8 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Rota não encontrad
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
-  const isUpstreamAiAuth = req.path.startsWith('/api/ia/') && (err.status === 401 || /API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(err.message || ''));
+  const isUpstreamAiAuth = (req.path.startsWith('/api/ia/') || req.path.startsWith('/api/live-tutor/'))
+    && (err.status === 401 || /API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(err.message || ''));
   const status = isUpstreamAiAuth ? 400 : (err.status || (err.type === 'entity.too.large' ? 413 : 500));
   const causeMsg = err.cause?.cause?.message || err.cause?.message || '';
   if (status >= 500) console.error('[api]', err, causeMsg ? `(causa: ${causeMsg})` : '');

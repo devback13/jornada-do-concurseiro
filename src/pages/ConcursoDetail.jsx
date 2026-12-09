@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Pencil, Trash2, Star, ExternalLink, LayoutDashboard, ClipboardList, BookOpenCheck, Radar, CheckCircle2, Archive, ArchiveRestore, MoreHorizontal, Sparkles, FileText } from 'lucide-react';
+import { ArrowLeft, Pencil, Trash2, Star, ExternalLink, LayoutDashboard, ClipboardList, BookOpenCheck, Headphones, Radar, CheckCircle2, Archive, ArchiveRestore, MoreHorizontal, Sparkles, FileText } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { navigate } from '../lib/router.js';
 import { getStatus, initials, hueFor, daysUntil, relDays } from '../lib/format.js';
@@ -8,6 +8,7 @@ import { Badge, Spinner, Tabs, ConfirmDialog, EmptyState, useToast } from '../co
 import OverviewTab from '../components/OverviewTab.jsx';
 import ProvasTab from '../components/ProvasTab.jsx';
 import ConteudoTab from '../components/ConteudoTab.jsx';
+import AprendizadoTab from '../components/AprendizadoTab.jsx';
 import MonitorTab from '../components/MonitorTab.jsx';
 
 export default function ConcursoDetail({ id, tab = 'geral' }) {
@@ -100,14 +101,16 @@ export default function ConcursoDetail({ id, tab = 'geral' }) {
         { value: 'geral', label: 'Visão geral', icon: LayoutDashboard },
         { value: 'provas', label: 'Provas e gabaritos', icon: ClipboardList, badge: c.provas?.length || 0 },
         { value: 'conteudo', label: 'Conteúdo verticalizado', icon: BookOpenCheck, badge: progConteudo.totalTopicos > 0 ? `${Math.round(progConteudo.percentual * 100)}%` : 0 },
+        { value: 'aprendizado', label: 'Aprendizado supervisionado', icon: Headphones },
         { value: 'monitor', label: 'Monitoramento', icon: Radar, badge: pendentes },
       ]} />
 
       <div className="tab-panel">
         {tab === 'provas' && <ProvasTab concurso={c} onSave={(provas) => update({ provas })} />}
         {tab === 'conteudo' && <ConteudoTab concurso={c} onSave={(conteudoProgramatico) => update({ conteudoProgramatico })} />}
+        {tab === 'aprendizado' && <AprendizadoTab concurso={c} onConcursoUpdated={load} />}
         {tab === 'monitor' && <MonitorTab concurso={c} setConcurso={setC} />}
-        {(tab === 'geral' || !['provas', 'conteudo', 'monitor'].includes(tab)) && <OverviewTab c={c} onUpdate={update} />}
+        {(tab === 'geral' || !['provas', 'conteudo', 'aprendizado', 'monitor'].includes(tab)) && <OverviewTab c={c} onUpdate={update} />}
       </div>
 
       <ConfirmDialog open={confirmDel} danger title="Excluir concurso?" confirmLabel="Excluir"

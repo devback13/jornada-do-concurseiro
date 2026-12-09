@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   KeyRound, Eye, EyeOff, Radar, Plus, X, Save, Loader2, Zap, Download, Upload,
   Database, CheckCircle2, RefreshCw, Sparkles, Check, Bot, Cpu, User, Mail,
-  Phone, Lock, Send, ExternalLink, Link2, ChevronDown,
+  Phone, Lock, Send, ExternalLink, Link2, ChevronDown, Headphones,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useConfig } from '../lib/configContext.js';
@@ -34,6 +34,15 @@ export default function Configuracoes({ user, onUserUpdated }) {
   const [keys, setKeys] = useState({ gemini: '', openai: '', anthropic: '' });
   const [models, setModels] = useState({ gemini: '', openai: '', anthropic: '' });
   const [show, setShow] = useState(false);
+
+  // Gemini Live API (Aprendizado Supervisionado)
+  const [liveKey, setLiveKey] = useState('');
+  const [showLiveKey, setShowLiveKey] = useState(false);
+  const [liveUseGeminiKey, setLiveUseGeminiKey] = useState(false);
+  const [liveModel, setLiveModel] = useState('gemini-3.8-live');
+  const [liveVoice, setLiveVoice] = useState('Aoede');
+  const [liveMaxMinutes, setLiveMaxMinutes] = useState(20);
+  const [liveIdleMinutes, setLiveIdleMinutes] = useState(3);
 
   // Telegram
   const [tgToken, setTgToken] = useState('');
@@ -68,6 +77,13 @@ export default function Configuracoes({ user, onUserUpdated }) {
       openai: config.providers?.openai?.model || '',
       anthropic: config.providers?.anthropic?.model || '',
     });
+    if (config.geminiLive) {
+      setLiveUseGeminiKey(Boolean(config.geminiLive.useGeminiKey));
+      setLiveModel(config.geminiLive.model || 'gemini-3.8-live');
+      setLiveVoice(config.geminiLive.voice || 'Aoede');
+      setLiveMaxMinutes(Number(config.geminiLive.maxMinutes) || 20);
+      setLiveIdleMinutes(Number(config.geminiLive.idleMinutes) || 3);
+    }
     setHorarios(config.monitorHorarios || []);
     if (config.telegram) {
       setTgChatId(config.telegram.chatId || '');
@@ -212,6 +228,60 @@ export default function Configuracoes({ user, onUserUpdated }) {
   const testar = () => run('test', async () => {
     const r = await api.testarIa(selected);
     toast(`Conexão OK com ${r.providerLabel} (${r.model}).`, { title: 'IA funcionando' });
+  });
+
+  // ---------- Gemini Live API ----------
+  const liveCfg = config.geminiLive || {};
+  const saveGeminiLive = () => run('live-save', async () => {
+    const patch = {
+      geminiLiveUseGeminiKey: liveUseGeminiKey,
+      geminiLiveModel: (liveModel || liveCfg.modeloPadrao || 'gemini-3.8-live').trim(),
+      geminiLiveVoice: liveVoice || 'Aoede',
+      geminiLiveMaxMinutes: Number(liveMaxMinutes) || 20,
+      geminiLiveIdleMinutes: Number(liveIdleMinutes) || 3,
+    };
+    if (liveKey.trim()) {
+      patch.geminiLiveApiKey = liveKey.trim();
+    }
+    await api.saveConfig(patch);
+    setLiveKey('');
+    await reload();
+    toast('Configurações da Gemini Live API salvas com sucesso.');
+  });
+
+  const toggleLiveShareGeminiKey = (checked) => run('live-share', async () => {
+    setLiveUseGeminiKey(checked);
+    await api.saveConfig({ geminiLiveUseGeminiKey: checked });
+    await reload();
+    toast(
+      checked
+        ? 'Gemini Live API vinculada à sua chave do Google Gemini.'
+        : 'Compartilhamento desativado. Informe uma chave dedicada abaixo se desejar.',
+    );
+  });
+
+  const removeGeminiLiveKey = () => run('live-rm', async () => {
+    await api.saveConfig({ geminiLiveApiKey: '' });
+    await reload();
+    toast('Chave dedicada da Gemini Live API removida.');
+  });
+
+  const testarLive = () => run('live-test', async () => {
+    if (liveKey.trim() || liveModel !== liveCfg.model || liveVoice !== liveCfg.voice) {
+      const patch = {
+        geminiLiveUseGeminiKey: liveUseGeminiKey,
+        geminiLiveModel: (liveModel || 'gemini-3.8-live').trim(),
+        geminiLiveVoice: liveVoice || 'Aoede',
+      };
+      if (liveKey.trim()) patch.geminiLiveApiKey = liveKey.trim();
+      await api.saveConfig(patch);
+      setLiveKey('');
+    }
+    const r = await api.testarGeminiLive();
+    await reload();
+    toast(`Token efêmero emitido com sucesso para ${r.model} (voz ${r.voice}).`, {
+      title: 'Gemini Live API pronta',
+    });
   });
 
   // ---------- Monitoramento & Dados ----------
@@ -597,6 +667,177 @@ export default function Configuracoes({ user, onUserUpdated }) {
                 </button>
               )}
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 3.5. GEMINI LIVE API (APRENDIZADO SUPERVISIONADO) */}
+      <section className="card form-section" id="gemini-live">
+        <header>
+          <span className="section-icon live-icon"><Headphones size={18} /></span>
+          <div>
+            <h2>Gemini Live API (Aprendizado Supervisionado)</h2>
+            <p className="muted small">
+              Comunicação multimodal em tempo real via WebSocket de baixa latência (voz natural + compartilhamento de tela) para o tutor especializado em concursos públicos. Sua chave permanece 100% protegida no servidor via tokens efêmeros.
+            </p>
+          </div>
+          <span className={`status-pill ${liveCfg.disponivel ? 'ok' : 'off'}`}>
+            {liveCfg.disponivel ? (
+              <><CheckCircle2 size={14} /> Ativa · {liveCfg.model || 'gemini-3.8-live'}</>
+            ) : (
+              'Não configurada'
+            )}
+          </span>
+        </header>
+
+        <div className="form-section-body grid-form">
+          <Field
+            label="Chave da API — Gemini Live API"
+            className="span-3"
+            hint={
+              liveCfg.chaveMascarada
+                ? (
+                  <>
+                    Chave em uso: <code>{liveCfg.chaveMascarada}</code> (
+                    {liveCfg.source === 'env'
+                      ? 'definida nas variáveis do servidor'
+                      : liveCfg.source === 'gemini_shared'
+                        ? 'reutilizando sua chave do Google Gemini'
+                        : 'chave dedicada salva na sua conta'}
+                    ). Deixe em branco para manter.
+                  </>
+                )
+                : (
+                  <>
+                    Gere sua chave no Google AI Studio em{' '}
+                    <a href={liveCfg.docsUrl || 'https://aistudio.google.com/apikey'} target="_blank" rel="noreferrer">
+                      {liveCfg.docsLabel || 'aistudio.google.com/apikey'}
+                    </a>
+                    . Ela nunca é exposta no navegador.
+                  </>
+                )
+            }
+          >
+            <div className="input-icon right">
+              <input
+                type={showLiveKey ? 'text' : 'password'}
+                value={liveKey}
+                onChange={(e) => setLiveKey(e.target.value)}
+                placeholder={liveCfg.chaveMascarada ? '••••••••••••' : 'Cole sua chave da Gemini Live API (AIza…)'}
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                className="icon-btn sm"
+                onClick={() => setShowLiveKey((s) => !s)}
+                aria-label={showLiveKey ? 'Ocultar chave Live' : 'Mostrar chave Live'}
+              >
+                {showLiveKey ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+          </Field>
+
+          <Field label="Voz do Tutor">
+            <select value={liveVoice} onChange={(e) => setLiveVoice(e.target.value)}>
+              {(liveCfg.suggestedVoices || [
+                { id: 'Aoede', label: 'Aoede (Clara e didática — Padrão)' },
+                { id: 'Kore', label: 'Kore (Firme e objetiva — Estilo banca)' },
+                { id: 'Puck', label: 'Puck (Dinâmica e ágil)' },
+                { id: 'Charon', label: 'Charon (Serena e analítica)' },
+                { id: 'Fenrir', label: 'Fenrir (Incisiva e rigorosa)' },
+              ]).map((v) => (
+                <option key={v.id} value={v.id}>{v.label}</option>
+              ))}
+            </select>
+          </Field>
+
+          {liveCfg.canShareGeminiKey && !liveCfg.hasDedicatedKey && (
+            <label className="switch span-4">
+              <input
+                type="checkbox"
+                checked={liveUseGeminiKey}
+                onChange={(e) => toggleLiveShareGeminiKey(e.target.checked)}
+                disabled={busy === 'live-share'}
+              />
+              <span className="switch-ui" />
+              <span>
+                <strong>Usar a mesma chave já cadastrada em Google Gemini</strong>{' '}
+                <span className="muted small">(desative caso prefira informar uma chave dedicada exclusivamente para sessões de áudio/vídeo ao vivo)</span>
+              </span>
+            </label>
+          )}
+
+          <Field
+            label="Modelo Gemini Live"
+            className="span-2"
+            hint="Use gemini-3.8-live para menor latência (<1s) ou gemini-3.8-live-extended-thinking para raciocínio aprofundado em segundo plano."
+          >
+            <input
+              list="models-gemini-live"
+              value={liveModel}
+              onChange={(e) => setLiveModel(e.target.value)}
+              placeholder={liveCfg.modeloPadrao || 'gemini-3.8-live'}
+            />
+            <datalist id="models-gemini-live">
+              {(liveCfg.suggestedModels || ['gemini-3.8-live', 'gemini-3.8-live-extended-thinking']).map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </Field>
+
+          <Field
+            label="Limite por sessão (min)"
+            hint="Aviso visual nos 2 min finais"
+          >
+            <select value={liveMaxMinutes} onChange={(e) => setLiveMaxMinutes(Number(e.target.value))}>
+              {[10, 15, 20, 30, 45, 60].map((m) => (
+                <option key={m} value={m}>{m} minutos</option>
+              ))}
+            </select>
+          </Field>
+
+          <Field
+            label="Autoencerrar em silêncio"
+            hint="Proteção de cota por inatividade"
+          >
+            <select value={liveIdleMinutes} onChange={(e) => setLiveIdleMinutes(Number(e.target.value))}>
+              {[2, 3, 5, 10, 15].map((m) => (
+                <option key={m} value={m}>{m} min sem interação</option>
+              ))}
+            </select>
+          </Field>
+
+          {liveCfg.usage && liveCfg.usage.totalSessoes > 0 && (
+            <div className="span-4 live-usage-strip">
+              <span><strong>{liveCfg.usage.totalSessoes}</strong> sessão(ões) realizadas</span>
+              <span><strong>{Math.round((liveCfg.usage.totalSegundos || 0) / 60)} min</strong> de tutoria acumulados</span>
+              <span><strong>{(liveCfg.usage.totalTokens || 0).toLocaleString('pt-BR')}</strong> tokens consumidos</span>
+              <span><strong>{liveCfg.usage.framesEnviados || 0}</strong> frames de tela analisados</span>
+            </div>
+          )}
+
+          <div className="span-4 row gap-sm wrap">
+            <button type="button" className="btn btn-primary" onClick={saveGeminiLive} disabled={busy === 'live-save'}>
+              {busy === 'live-save' ? <Loader2 size={16} className="spin" /> : <Save size={16} />} Salvar Gemini Live API
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline"
+              onClick={testarLive}
+              disabled={(!liveCfg.disponivel && !liveKey.trim()) || busy === 'live-test'}
+            >
+              {busy === 'live-test' ? <Loader2 size={16} className="spin" /> : <Zap size={16} />} Testar conexão Live
+            </button>
+            {liveCfg.hasDedicatedKey && (
+              <button
+                type="button"
+                className="btn btn-ghost danger"
+                onClick={removeGeminiLiveKey}
+                disabled={busy === 'live-rm'}
+              >
+                Remover chave dedicada
+              </button>
+            )}
           </div>
         </div>
       </section>

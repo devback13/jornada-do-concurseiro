@@ -159,6 +159,17 @@ export const api = {
   vincularTelegram: () => request('POST', '/api/telegram/vincular'),
   testarTelegram: () => request('POST', '/api/telegram/testar'),
   importBackup: (data) => request('POST', '/api/backup', data),
+
+  // Aprendizado Supervisionado (Gemini Live API)
+  liveOverview: (concursoId) => request('GET', `/api/live-tutor/overview${concursoId ? `?concursoId=${encodeURIComponent(concursoId)}` : ''}`),
+  testarGeminiLive: () => request('POST', '/api/live-tutor/testar'),
+  startLiveSession: (payload) => request('POST', '/api/live-tutor/session', payload),
+  updateLiveContext: (payload) => request('POST', '/api/live-tutor/context', payload),
+  execLiveTool: (payload) => request('POST', '/api/live-tutor/tool', payload),
+  endLiveSession: (sessionId, payload) => request('POST', `/api/live-tutor/session/${encodeURIComponent(sessionId)}/end`, payload),
+  createFlashcard: (payload) => request('POST', '/api/live-tutor/flashcards', payload),
+  updateFlashcard: (id, payload) => request('PUT', `/api/live-tutor/flashcards/${encodeURIComponent(id)}`, payload),
+  deleteFlashcard: (id) => request('DELETE', `/api/live-tutor/flashcards/${encodeURIComponent(id)}`),
 };
 
 export function fileToBase64(file) {
