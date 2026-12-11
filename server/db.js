@@ -101,6 +101,28 @@ export async function ensureSchema() {
       )
     `;
     await sql`CREATE INDEX IF NOT EXISTS idx_live_sessions_user_concurso ON live_sessions(user_id, concurso_id, created_at DESC)`;
+    await sql`
+      CREATE TABLE IF NOT EXISTS live_materiais (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        concurso_id TEXT,
+        data JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+    await sql`CREATE INDEX IF NOT EXISTS idx_live_materiais_user_concurso ON live_materiais(user_id, concurso_id, updated_at DESC)`;
+    await sql`
+      CREATE TABLE IF NOT EXISTS live_upload_chunks (
+        upload_id TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+        payload_b64 TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (upload_id, chunk_index)
+      )
+    `;
     return true;
   })().catch((err) => {
     _schemaReady = null;
@@ -122,11 +144,13 @@ const EMPTY_LOCAL = {
   liveFlashcards: [],
   liveAvaliacoes: [],
   liveSessions: [],
+  liveMateriais: [],
   settings: {},
 };
 
 let localState = null;
 let writeChain = Promise.resolve();
+const localChunkStore = new Map();
 
 function loadLocal() {
   if (localState) return localState;
@@ -138,6 +162,7 @@ function loadLocal() {
       if (!Array.isArray(localState.liveFlashcards)) localState.liveFlashcards = [];
       if (!Array.isArray(localState.liveAvaliacoes)) localState.liveAvaliacoes = [];
       if (!Array.isArray(localState.liveSessions)) localState.liveSessions = [];
+      if (!Array.isArray(localState.liveMateriais)) localState.liveMateriais = [];
     } catch {
       localState = structuredClone(EMPTY_LOCAL);
     }
@@ -393,6 +418,7 @@ export const db = {
       await sql`DELETE FROM live_flashcards WHERE concurso_id = ${id} AND user_id = ${userId}`;
       await sql`DELETE FROM live_avaliacoes WHERE concurso_id = ${id} AND user_id = ${userId}`;
       await sql`DELETE FROM live_sessions WHERE concurso_id = ${id} AND user_id = ${userId}`;
+      await sql`DELETE FROM live_materiais WHERE concurso_id = ${id} AND user_id = ${userId}`;
       const rows = await sql`DELETE FROM concursos WHERE id = ${id} AND user_id = ${userId} RETURNING id`;
       return rows.length > 0;
     }
@@ -404,6 +430,7 @@ export const db = {
     s.liveFlashcards = s.liveFlashcards.filter((f) => !(f.concursoId === id && f.userId === userId));
     s.liveAvaliacoes = s.liveAvaliacoes.filter((a) => !(a.concursoId === id && a.userId === userId));
     s.liveSessions = s.liveSessions.filter((ls) => !(ls.concursoId === id && ls.userId === userId));
+    s.liveMateriais = s.liveMateriais.filter((m) => !(m.concursoId === id && m.userId === userId));
     await persistLocal();
     return s.concursos.length < before;
   },
@@ -760,6 +787,7 @@ export const db = {
       id,
       userId,
       concursoId: data.concursoId || null,
+      materialId: data.materialId || null,
       status: 'active',
       modo: data.modo || 'arguicao_feynman',
       banca: data.banca || '',
@@ -870,5 +898,201 @@ export const db = {
       sessoesHoje,
       segundosHoje,
     };
+  },
+
+  // ---------- Professor Especialista: Materiais Didáticos & Cadernos Analisados ----------
+  async listMateriais(userId, concursoId = null) {
+    if (!userId) return [];
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      const rows = concursoId
+        ? await sql`
+            SELECT data FROM live_materiais
+            WHERE user_id = ${userId} AND concurso_id = ${concursoId}
+            ORDER BY updated_at DESC
+            LIMIT 50
+          `
+        : await sql`
+            SELECT data FROM live_materiais
+            WHERE user_id = ${userId}
+            ORDER BY updated_at DESC
+            LIMIT 50
+          `;
+      return rows.map((r) => r.data);
+    }
+    return loadLocal().liveMateriais
+      .filter((m) => m.userId === userId && (!concursoId || m.concursoId === concursoId))
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+      .slice(0, 50);
+  },
+
+  async getMaterial(userId, id) {
+    if (!userId || !id) return null;
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      const rows = await sql`SELECT data FROM live_materiais WHERE id = ${id} AND user_id = ${userId} LIMIT 1`;
+      return rows[0]?.data || null;
+    }
+    return loadLocal().liveMateriais.find((m) => m.id === id && m.userId === userId) || null;
+  },
+
+  async createMaterial(userId, data) {
+    const id = data.id || uid();
+    const ts = now();
+    const record = {
+      ...data,
+      id,
+      userId,
+      concursoId: data.concursoId || null,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      await sql`
+        INSERT INTO live_materiais (id, user_id, concurso_id, data, created_at, updated_at)
+        VALUES (${id}, ${userId}, ${record.concursoId}, ${JSON.stringify(record)}::jsonb, ${ts}, ${ts})
+      `;
+      return record;
+    }
+
+    const s = loadLocal();
+    s.liveMateriais.unshift(record);
+    s.liveMateriais = s.liveMateriais.slice(0, 100);
+    await persistLocal();
+    return record;
+  },
+
+  async updateMaterial(userId, id, patch) {
+    const current = await this.getMaterial(userId, id);
+    if (!current) return null;
+    const ts = now();
+    const merged = {
+      ...current,
+      ...patch,
+      id,
+      userId,
+      updatedAt: ts,
+    };
+
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      await sql`
+        UPDATE live_materiais
+        SET data = ${JSON.stringify(merged)}::jsonb, updated_at = ${ts}
+        WHERE id = ${id} AND user_id = ${userId}
+      `;
+      return merged;
+    }
+
+    const s = loadLocal();
+    const idx = s.liveMateriais.findIndex((m) => m.id === id && m.userId === userId);
+    if (idx === -1) return null;
+    s.liveMateriais[idx] = merged;
+    await persistLocal();
+    return merged;
+  },
+
+  async deleteMaterial(userId, id) {
+    if (!userId || !id) return false;
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      const rows = await sql`DELETE FROM live_materiais WHERE id = ${id} AND user_id = ${userId} RETURNING id`;
+      return rows.length > 0;
+    }
+    const s = loadLocal();
+    const before = s.liveMateriais.length;
+    s.liveMateriais = s.liveMateriais.filter((m) => !(m.id === id && m.userId === userId));
+    await persistLocal();
+    return s.liveMateriais.length < before;
+  },
+
+  // ---------- Staging temporário de chunks de arquivos (compatível com Vercel Serverless) ----------
+  async saveUploadChunk(userId, uploadId, chunkIndex, buffer, meta = {}) {
+    const b64 = Buffer.isBuffer(buffer) ? buffer.toString('base64') : String(buffer || '');
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      await sql`DELETE FROM live_upload_chunks WHERE created_at < NOW() - INTERVAL '45 minutes'`.catch(() => {});
+      await sql`
+        INSERT INTO live_upload_chunks (upload_id, chunk_index, user_id, meta, payload_b64, created_at)
+        VALUES (${uploadId}, ${chunkIndex}, ${userId}, ${JSON.stringify(meta)}::jsonb, ${b64}, NOW())
+        ON CONFLICT (upload_id, chunk_index)
+        DO UPDATE SET payload_b64 = EXCLUDED.payload_b64, meta = EXCLUDED.meta, created_at = NOW()
+      `;
+      return;
+    }
+    const nowMs = Date.now();
+    for (const [k, v] of localChunkStore.entries()) {
+      if (nowMs - v.ts > 45 * 60_000) localChunkStore.delete(k);
+    }
+    localChunkStore.set(`${userId}:${uploadId}:${chunkIndex}`, { b64, meta, ts: nowMs });
+  },
+
+  async consumeUploadChunks(userId, uploadId, totalChunks) {
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      const rows = await sql`
+        SELECT chunk_index, payload_b64, meta
+        FROM live_upload_chunks
+        WHERE upload_id = ${uploadId} AND user_id = ${userId} AND chunk_index >= 0
+        ORDER BY chunk_index ASC
+      `;
+      await sql`DELETE FROM live_upload_chunks WHERE upload_id = ${uploadId} AND user_id = ${userId} AND chunk_index >= 0`;
+      if (rows.length < totalChunks) {
+        throw Object.assign(new Error('Falha ao remontar partes do arquivo enviado. Tente reenviar o arquivo.'), { status: 400 });
+      }
+      const buffers = rows.map((r) => Buffer.from(r.payload_b64, 'base64'));
+      return { buffer: Buffer.concat(buffers), meta: rows[0]?.meta || {} };
+    }
+
+    const buffers = [];
+    let firstMeta = {};
+    for (let i = 0; i < totalChunks; i++) {
+      const key = `${userId}:${uploadId}:${i}`;
+      const entry = localChunkStore.get(key);
+      localChunkStore.delete(key);
+      if (!entry) {
+        throw Object.assign(new Error('Parte do arquivo expirada ou ausente. Tente reenviar o arquivo.'), { status: 400 });
+      }
+      if (i === 0) firstMeta = entry.meta || {};
+      buffers.push(Buffer.from(entry.b64, 'base64'));
+    }
+    return { buffer: Buffer.concat(buffers), meta: firstMeta };
+  },
+
+  async saveStagedPayload(userId, stageId, payloadObj) {
+    const b64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64');
+    await this.saveUploadChunk(userId, `stage:${stageId}`, -1, b64, { staged: true });
+  },
+
+  async getStagedPayload(userId, stageId, { consume = false } = {}) {
+    const uploadId = `stage:${stageId}`;
+    if (isPostgresConfigured()) {
+      await ensureSchema();
+      const sql = getSql();
+      const rows = await sql`
+        SELECT payload_b64 FROM live_upload_chunks
+        WHERE upload_id = ${uploadId} AND user_id = ${userId} AND chunk_index = -1
+        LIMIT 1
+      `;
+      if (consume) {
+        await sql`DELETE FROM live_upload_chunks WHERE upload_id = ${uploadId} AND user_id = ${userId}`.catch(() => {});
+      }
+      if (!rows[0]) return null;
+      return JSON.parse(Buffer.from(rows[0].payload_b64, 'base64').toString('utf8'));
+    }
+    const key = `${userId}:${uploadId}:-1`;
+    const entry = localChunkStore.get(key);
+    if (consume) localChunkStore.delete(key);
+    if (!entry) return null;
+    return JSON.parse(Buffer.from(entry.b64, 'base64').toString('utf8'));
   },
 };

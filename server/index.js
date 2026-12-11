@@ -36,6 +36,14 @@ import {
   executeLiveTool,
   finalizeTutorSession,
 } from './liveTutor.js';
+import {
+  handleMaterialChunkUpload,
+  startMaterialAnalysis,
+  pollMaterialAnalysis,
+  generateMoreQuestionsFromMaterial,
+  generateVisualResourceForMaterial,
+  synthesizeFromMaterial,
+} from './professorMaterial.js';
 import { resolveBancaId } from '../src/lib/bancas.js';
 
 const app = express();
@@ -378,14 +386,15 @@ app.post('/api/ia/testar', requireAuth, wrap(async (req, res) => {
 // ----------------------------- Aprendizado Supervisionado (Gemini Live API) -----------------------------
 app.get('/api/live-tutor/overview', requireAuth, wrap(async (req, res) => {
   const concursoId = req.query?.concursoId ? String(req.query.concursoId) : null;
-  const [liveConfig, flashcards, avaliacoes, sessions, usage] = await Promise.all([
+  const [liveConfig, flashcards, avaliacoes, sessions, usage, materiais] = await Promise.all([
     getPublicGeminiLiveSettings(req.user.id),
     db.listFlashcards(req.user.id, concursoId),
     db.listAvaliacoes(req.user.id, concursoId),
     db.listLiveSessions(req.user.id, concursoId, 25),
     db.getLiveUsageStats(req.user.id, concursoId),
+    db.listMateriais(req.user.id, concursoId),
   ]);
-  res.json({ liveConfig, flashcards, avaliacoes, sessions, usage });
+  res.json({ liveConfig, flashcards, avaliacoes, sessions, usage, materiais });
 }));
 
 app.post('/api/live-tutor/testar', requireAuth, wrap(async (req, res) => {
@@ -447,6 +456,79 @@ app.put('/api/live-tutor/flashcards/:id', requireAuth, wrap(async (req, res) => 
 
 app.delete('/api/live-tutor/flashcards/:id', requireAuth, wrap(async (req, res) => {
   const ok = await db.deleteFlashcard(req.user.id, req.params.id);
+  res.status(ok ? 204 : 404).end();
+}));
+
+// ---------- Professor Especialista: Upload Multi-Arquivo, Análise Fiel, Visuais & Questões ----------
+app.post(
+  '/api/live-tutor/materiais/upload-chunk',
+  requireAuth,
+  express.raw({ type: () => true, limit: '4.3mb' }),
+  wrap(async (req, res) => {
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+    const uploadId = req.headers['x-upload-id'] ? decodeURIComponent(String(req.headers['x-upload-id'])) : '';
+    const chunkIndex = Number(req.headers['x-chunk-index'] || 0);
+    const totalChunks = Number(req.headers['x-total-chunks'] || 1);
+    const fileName = req.headers['x-file-name'] ? decodeURIComponent(String(req.headers['x-file-name'])) : 'material.pdf';
+    const mimeType = req.headers['x-file-mime']
+      ? decodeURIComponent(String(req.headers['x-file-mime']))
+      : String(req.headers['content-type'] || 'application/pdf').split(';')[0];
+
+    const out = await handleMaterialChunkUpload(req.user.id, {
+      uploadId,
+      chunkIndex,
+      totalChunks,
+      fileName,
+      mimeType,
+      buffer,
+    });
+    res.json(out);
+  }),
+);
+
+app.post('/api/live-tutor/materiais/analisar', requireAuth, wrap(async (req, res) => {
+  const result = await startMaterialAnalysis(req.user, req.body || {});
+  res.status(result.status === 'completed' ? 200 : 202).json(result);
+}));
+
+app.post('/api/live-tutor/materiais/analisar-status/:jobId', requireAuth, wrap(async (req, res) => {
+  res.json(await pollMaterialAnalysis(req.user, req.params.jobId));
+}));
+
+app.post('/api/live-tutor/materiais/:id/questoes', requireAuth, wrap(async (req, res) => {
+  res.json(await generateMoreQuestionsFromMaterial(req.user, req.params.id, req.body || {}));
+}));
+
+app.post('/api/live-tutor/materiais/:id/visual', requireAuth, wrap(async (req, res) => {
+  res.json(await generateVisualResourceForMaterial(req.user, req.params.id, req.body || {}));
+}));
+
+app.post('/api/live-tutor/materiais/:id/sintese', requireAuth, wrap(async (req, res) => {
+  res.json(await synthesizeFromMaterial(req.user, req.params.id, req.body || {}));
+}));
+
+app.post('/api/live-tutor/materiais/:id/avaliar', requireAuth, wrap(async (req, res) => {
+  const mat = await db.getMaterial(req.user.id, req.params.id);
+  if (!mat) return res.status(404).json({ error: 'Material não encontrado.' });
+  const r = await executeLiveTool(req.user, {
+    concursoId: mat.concursoId || req.body?.concursoId || null,
+    toolName: 'registrar_avaliacao_topico',
+    args: {
+      disciplina: req.body?.disciplina || mat.disciplina,
+      topico: req.body?.topico || mat.topico,
+      nivelDominio: req.body?.nivelDominio,
+      acertos: req.body?.acertos || 0,
+      erros: req.body?.erros || 0,
+      observacao: req.body?.observacao || '',
+      marcarComoEstudado: req.body?.marcarComoEstudado,
+    },
+    context: { banca: mat.banca, materialId: mat.id },
+  });
+  res.json(r);
+}));
+
+app.delete('/api/live-tutor/materiais/:id', requireAuth, wrap(async (req, res) => {
+  const ok = await db.deleteMaterial(req.user.id, req.params.id);
   res.status(ok ? 204 : 404).end();
 }));
 

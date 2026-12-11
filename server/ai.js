@@ -13,7 +13,7 @@ export const PROVIDERS = {
     label: 'Google Gemini',
     shortLabel: 'Gemini',
     defaultModel: 'gemini-3.8-flash',
-    suggestedModels: ['gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'],
+    suggestedModels: ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'],
     envKeys: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
     modelEnv: 'GEMINI_MODEL',
     settingsKey: 'geminiApiKey',
@@ -316,7 +316,7 @@ Regras obrigatórias:
 const SYSTEM_MONITOR = 'Você ajuda concurseiros a acompanhar páginas de concursos públicos. Responda em português, em no máximo 2 frases objetivas, destacando o que importa ao candidato (novos editais, retificações, prorrogações, resultados, locais de prova). Ignore mudanças irrelevantes de layout.';
 
 /** Adiciona additionalProperties: false recursivamente (exigido por OpenAI strict JSON schema e Anthropic). */
-function makeStrictSchema(node) {
+export function makeStrictSchema(node) {
   if (!node || typeof node !== 'object') return node;
   if (Array.isArray(node)) return node.map(makeStrictSchema);
   const copy = { ...node };
@@ -331,7 +331,7 @@ function makeStrictSchema(node) {
   return copy;
 }
 
-function parseJsonResult(raw, fallbackMsg = 'A IA não retornou um JSON válido. Tente novamente.') {
+export function parseJsonResult(raw, fallbackMsg = 'A IA não retornou um JSON válido. Tente novamente.') {
   if (raw && typeof raw === 'object') return raw;
   try {
     return JSON.parse(String(raw || ''));
@@ -342,7 +342,7 @@ function parseJsonResult(raw, fallbackMsg = 'A IA não retornou um JSON válido.
   }
 }
 
-function parseJobId(jobId) {
+export function parseJobId(jobId) {
   const s = String(jobId || '');
   const idx = s.indexOf(':');
   if (idx > 0) {
@@ -536,7 +536,7 @@ export function buildGeminiError(source, { model = '', stage = '' } = {}) {
 // ---------------------------------------------------------------------------
 // Adaptador 1: Google Gemini (@google/genai Interactions API)
 // ---------------------------------------------------------------------------
-async function waitGeminiFileActive(ai, file, model = '') {
+export async function waitGeminiFileActive(ai, file, model = '') {
   let f = file;
   for (let i = 0; i < 20 && f.state && f.state !== 'ACTIVE'; i++) {
     if (f.state === 'FAILED') {
@@ -557,7 +557,8 @@ async function toGeminiParts(ai, items, model = '') {
     if (item.kind === 'text') {
       parts.push({ type: 'text', text: item.text });
     } else if (item.kind === 'file_ref' && item.uri) {
-      parts.push({ type: 'document', uri: item.uri, mime_type: item.mimeType || 'application/pdf' });
+      const mime = item.mimeType || 'application/pdf';
+      parts.push({ type: mime.startsWith('image/') ? 'image' : 'document', uri: item.uri, mime_type: mime });
     } else if (item.kind === 'pdf') {
       if (item.buffer.length <= INLINE_LIMIT) {
         parts.push({ type: 'document', data: item.buffer.toString('base64'), mime_type: 'application/pdf' });
@@ -698,7 +699,7 @@ async function runGeminiText(cfg, { system, prompt }) {
 // ---------------------------------------------------------------------------
 // Adaptador 2: OpenAI (ChatGPT — Responses API + Files API)
 // ---------------------------------------------------------------------------
-async function openAiFetch(apiKey, endpoint, init = {}, timeoutMs = 45_000) {
+export async function openAiFetch(apiKey, endpoint, init = {}, timeoutMs = 45_000) {
   const res = await fetch(`https://api.openai.com/v1${endpoint}`, {
     ...init,
     signal: AbortSignal.timeout(timeoutMs),
@@ -742,7 +743,8 @@ async function toOpenAiContent(apiKey, items) {
     if (item.kind === 'text') {
       content.push({ type: 'input_text', text: item.text });
     } else if (item.kind === 'file_ref' && item.fileId) {
-      content.push({ type: 'input_file', file_id: item.fileId });
+      const isImg = String(item.mimeType || '').startsWith('image/');
+      content.push({ type: isImg ? 'input_image' : 'input_file', file_id: item.fileId });
     } else if (item.kind === 'pdf') {
       const filename = item.filename || 'documento.pdf';
       if (item.buffer.length <= INLINE_LIMIT) {
@@ -973,18 +975,18 @@ async function runAnthropicText(cfg, { system, prompt }) {
 // ---------------------------------------------------------------------------
 // Dispatchers unificados
 // ---------------------------------------------------------------------------
-async function dispatchStructured(cfg, opts) {
+export async function dispatchStructured(cfg, opts) {
   if (cfg.provider === 'openai') return runOpenAiStructured(cfg, opts);
   if (cfg.provider === 'anthropic') return runAnthropicStructured(cfg, opts);
   return runGeminiStructured(cfg, opts);
 }
 
-async function dispatchPoll(cfg, rawId) {
+export async function dispatchPoll(cfg, rawId) {
   if (cfg.provider === 'openai') return pollOpenAiStructured(cfg, rawId);
   return pollGeminiStructured(cfg, rawId);
 }
 
-async function dispatchText(cfg, opts) {
+export async function dispatchText(cfg, opts) {
   if (cfg.provider === 'openai') return runOpenAiText(cfg, opts);
   if (cfg.provider === 'anthropic') return runAnthropicText(cfg, opts);
   return runGeminiText(cfg, opts);

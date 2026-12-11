@@ -170,6 +170,54 @@ export const api = {
   createFlashcard: (payload) => request('POST', '/api/live-tutor/flashcards', payload),
   updateFlashcard: (id, payload) => request('PUT', `/api/live-tutor/flashcards/${encodeURIComponent(id)}`, payload),
   deleteFlashcard: (id) => request('DELETE', `/api/live-tutor/flashcards/${encodeURIComponent(id)}`),
+
+  // Professor Especialista (Upload Multi-Arquivo em Chunks, Análise Fiel, Visuais & Questões)
+  uploadMaterialFile: async (file, { onProgress } = {}) => {
+    const CHUNK_SIZE = Math.floor(2.8 * 1024 * 1024); // ~2,8 MB por chunk (abaixo do teto de 4,5 MB da Vercel)
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const uploadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+    const mime =
+      file.type ||
+      (file.name.toLowerCase().endsWith('.pdf')
+        ? 'application/pdf'
+        : file.name.toLowerCase().endsWith('.html')
+          ? 'text/html'
+          : 'text/plain');
+
+    let lastResp = null;
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const slice = file.slice(idx * CHUNK_SIZE, Math.min(file.size, (idx + 1) * CHUNK_SIZE));
+      lastResp = await requestBinary('/api/live-tutor/materiais/upload-chunk', slice, {
+        'X-Upload-Id': encodeURIComponent(uploadId),
+        'X-Chunk-Index': String(idx),
+        'X-Total-Chunks': String(totalChunks),
+        'X-File-Name': encodeURIComponent(file.name),
+        'X-File-Mime': encodeURIComponent(mime),
+      });
+      onProgress?.({ chunkIndex: idx + 1, totalChunks, fileName: file.name });
+    }
+    if (!lastResp?.stagedFile) {
+      throw new Error(`Falha ao preparar o arquivo "${file.name}" para análise.`);
+    }
+    return lastResp.stagedFile;
+  },
+  analisarMateriaisProfessor: async (payload) => {
+    const start = await request('POST', '/api/live-tutor/materiais/analisar', payload);
+    if (start?.status === 'completed' || start?.material) return start;
+    return pollUntilDone(() =>
+      request('POST', `/api/live-tutor/materiais/analisar-status/${encodeURIComponent(start.jobId)}`, {}),
+    );
+  },
+  gerarQuestoesMaterial: (materialId, payload) =>
+    request('POST', `/api/live-tutor/materiais/${encodeURIComponent(materialId)}/questoes`, payload),
+  gerarVisualMaterial: (materialId, payload) =>
+    request('POST', `/api/live-tutor/materiais/${encodeURIComponent(materialId)}/visual`, payload),
+  sintetizarDoMaterial: (materialId, payload) =>
+    request('POST', `/api/live-tutor/materiais/${encodeURIComponent(materialId)}/sintese`, payload),
+  avaliarDominioMaterial: (materialId, payload) =>
+    request('POST', `/api/live-tutor/materiais/${encodeURIComponent(materialId)}/avaliar`, payload),
+  deleteMaterial: (materialId) =>
+    request('DELETE', `/api/live-tutor/materiais/${encodeURIComponent(materialId)}`),
 };
 
 export function fileToBase64(file) {

@@ -16,11 +16,17 @@ import {
   resolveBancaId,
   consultarPerfilBanca,
 } from '../src/lib/bancas.js';
+import {
+  buildMaterialDossierPrompt,
+  generateVisualResourceForMaterial,
+  generateMoreQuestionsFromMaterial,
+} from './professorMaterial.js';
 
 export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
 export const SUGGESTED_LIVE_MODELS = [
   'gemini-3.8-live',
   'gemini-3.8-live-extended-thinking',
+  'gemini-4-live',
 ];
 
 export const DEFAULT_LIVE_VOICE = 'Aoede';
@@ -251,6 +257,67 @@ export const LIVE_TOOL_DECLARATIONS = [
       required: ['banca'],
     },
   },
+  {
+    name: 'consultar_material_aluno',
+    behavior: 'NON_BLOCKING',
+    description:
+      'Consulta conceitos, módulos teóricos, regras, prazos e padrões de questões extraídos fielmente dos PDFs (materiais didáticos e cadernos de questões) enviados pelo aluno.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        consulta: {
+          type: 'STRING',
+          description: 'Conceito, termo, módulo ou subtópico que deseja consultar nos arquivos analisados do aluno.',
+        },
+      },
+    },
+  },
+  {
+    name: 'apresentar_recurso_visual',
+    behavior: 'NON_BLOCKING',
+    description:
+      'Exibe ou gera em tempo real no Quadro Visual Interativo do aluno uma animação passo a passo, um mapa conceitual/diagrama ou uma ilustração/imagem didática sobre o ponto que o professor está explicando.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        recursoId: {
+          type: 'STRING',
+          description: 'ID de um recurso visual já existente no dossiê do material (ex.: vis-anim-..., vis-diag-...) para destacá-lo imediatamente na tela. Omita se quiser gerar um novo.',
+        },
+        formato: {
+          type: 'STRING',
+          description: 'Tipo do recurso visual a exibir/gerar: "animacao" (animação interativa passo a passo), "diagrama_svg" (mapa conceitual esquematizado) ou "imagem_ia" (ilustração/infográfico visual).',
+        },
+        temaVisual: {
+          type: 'STRING',
+          description: 'Conceito ou processo específico do material a ser demonstrado visualmente na tela do aluno.',
+        },
+      },
+    },
+  },
+  {
+    name: 'gerar_questao_estilo_material',
+    behavior: 'NON_BLOCKING',
+    description:
+      'Cria e projeta na tela do aluno uma questão inédita altamente semelhante à banca examinadora e ao caderno/material enviado pelo aluno, baseada exclusivamente no conteúdo analisado.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        subtopico: {
+          type: 'STRING',
+          description: 'Subtópico ou conceito específico do material a ser cobrado na questão.',
+        },
+        modalidade: {
+          type: 'STRING',
+          description: 'Formato opcional: "auto", "multipla" (A–E) ou "certo_errado" (C/E).',
+        },
+        foco: {
+          type: 'STRING',
+          description: 'Foco opcional: "equilibrado", "pegadinhas" ou "casos_praticos".',
+        },
+      },
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -403,6 +470,7 @@ export async function buildLiveSystemInstruction({
   disciplina = '',
   topico = '',
   modo = 'arguicao_feynman',
+  material = null,
 }) {
   const modoMeta = MODOS_ESTUDO.find((m) => m.id === modo) || MODOS_ESTUDO[0];
   const perfilBanca = consultarPerfilBanca({ banca, disciplina, topico });
@@ -432,7 +500,13 @@ export async function buildLiveSystemInstruction({
         .join('; ')}.`
     : '';
 
-  const systemInstruction = `Você é o Tutor Especialista de Alta Performance em Concursos Públicos da plataforma "Jornada do Concurseiro", conversando ao vivo por voz em tempo real com ${user.nome || 'o candidato'}.
+  const materialBlock = material
+    ? buildMaterialDossierPrompt(material)
+    : modo === 'professor_especialista'
+      ? '\n=== OBSERVAÇÃO SOBRE MATERIAL ===\nO aluno iniciou a aula no modo Professor Especialista ainda sem selecionar um PDF específico; ensine o tópico selecionado com rigor técnico absoluto para a banca escolhida e oriente que ele também pode enviar PDFs de apostilas/cadernos de questões no painel do Professor Especialista.'
+      : '';
+
+  const systemInstruction = `Você é o Tutor e Professor Especialista de Alta Performance em Concursos Públicos da plataforma "Jornada do Concurseiro", conversando ao vivo por voz em tempo real com ${user.nome || 'o candidato'}.
 
 === CONTEXTO DO ESTUDO (TRÍADE BANCA × DISCIPLINA × TÓPICO) ===
 - ${concursoCtx}
@@ -450,6 +524,7 @@ export async function buildLiveSystemInstruction({
 ${perfilBanca.pegadinhasRecorrentes.map((p) => `  * ${p}`).join('\n')}
 
 === ${modoMeta.instrucaoModo} ===
+${materialBlock}
 
 === DIAGNÓSTICO INICIAL DO CANDIDATO ===
 - ${vulnerabilidadesTxt}
@@ -457,14 +532,15 @@ ${topicosFracosTxt ? `- ${topicosFracosTxt}` : ''}
 
 === REGRAS DE OURO DE COMUNICAÇÃO POR VOZ E USO DE FERRAMENTAS ===
 1. IDIOMA E POSTURA: Fale SEMPRE em português do Brasil natural, claro, articulado e com ritmo dinâmico de mentoria individual para concursos públicos.
-2. CONCISÃO ORAL (BAIXA LATÊNCIA): Mantenha cada fala enxuta (2 a 4 frases por turno) e termine sempre devolvendo a palavra ao candidato com uma pergunta, provocação ou item de julgamento. Nunca faça monólogos longos nem leia asteriscos ou formatação Markdown em voz alta.
+2. CONCISÃO ORAL (BAIXA LATÊNCIA): Mantenha cada fala enxuta (2 a 4 frases por turno) e termine sempre devolvendo a palavra ao candidato com uma verificação de entendimento, pergunta, provocação ou item de julgamento. Nunca faça monólogos longos nem leia asteriscos ou formatação Markdown em voz alta.
 3. SUPORTE A BARGE-IN: Se o candidato interromper ou corrigir o raciocínio no meio, acolha imediatamente o ponto dele sem repetir tudo do início.
 4. USO ATIVO DE FUNCTION CALLING (FERRAMENTAS):
-   - Chame \`criar_flashcard\` proativamente sempre que o candidato errar um conceito, confundir um prazo/quórum, cair em uma pegadinha da banca ${perfilBanca.sigla} ou pedir para anotar um cartão. Avise brevemente na fala ("Já salvei um flashcard sobre essa pegadinha para sua revisão").
-   - Chame \`registrar_avaliacao_topico\` ao concluir um ciclo de avaliação do tópico (ou quando perceber evolução clara) com nota de 0 a 100.
+   - Chame \`criar_flashcard\` proativamente sempre que ensinar um conceito crítico, quando o candidato errar um conceito/prazo, cair em uma pegadinha da banca ${perfilBanca.sigla} ou pedir para anotar um cartão. Avise brevemente na fala ("Já salvei um flashcard sobre esse ponto").
+   - Chame \`registrar_avaliacao_topico\` ao concluir um ciclo de avaliação/aula do tópico (ou quando perceber evolução clara) com nota de 0 a 100.
    - Chame \`buscar_questoes_erradas\` quando quiser consultar erros detalhados de outras disciplinas/bancas do aluno.
    - Chame \`consultar_perfil_banca\` caso o candidato peça comparação ou mude de banca/tópico durante a conversa.
-5. FIDELIDADE TÉCNICA: Nunca invente artigos de lei, súmulas ou teses jurisprudenciais. Fundamente sempre com rigor técnico de prova.`;
+   - No modo Professor Especialista (ou quando houver material analisado): use \`apresentar_recurso_visual\` para mostrar animações, diagramas ou imagens no Quadro Visual do aluno enquanto explica, \`gerar_questao_estilo_material\` para lançar questões inéditas no estilo do material/banca na tela, e \`consultar_material_aluno\` para buscar detalhes específicos dos PDFs enviados.
+5. FIDELIDADE TÉCNICA: Quando houver dossiê de material enviado pelo aluno, mantenha fidelidade exclusiva e absoluta a ele. Nunca invente artigos de lei, súmulas ou teses jurisprudenciais.`;
 
   return { systemInstruction, perfilBanca, modoMeta };
 }
@@ -509,6 +585,7 @@ export async function createTutorSession(user, body = {}) {
   const modo = String(body.modo || 'arguicao_feynman').trim();
   const cargo = String(body.cargo || '').trim();
   const concursoId = body.concursoId ? String(body.concursoId) : null;
+  const materialId = body.materialId ? String(body.materialId) : null;
   const existingSessionId = body.sessionId ? String(body.sessionId) : null;
   const resumptionHandle = body.resumptionHandle ? String(body.resumptionHandle) : '';
 
@@ -523,6 +600,12 @@ export async function createTutorSession(user, body = {}) {
   const concurso = concursoId ? await db.getConcurso(user.id, concursoId) : null;
   const bancaId = resolveBancaId(bancaRaw);
 
+  let material = materialId ? await db.getMaterial(user.id, materialId) : null;
+  if (!material && modo === 'professor_especialista') {
+    const recent = await db.listMateriais(user.id, concursoId);
+    material = recent[0] || null;
+  }
+
   const { systemInstruction, perfilBanca, modoMeta } = await buildLiveSystemInstruction({
     user,
     concurso,
@@ -531,6 +614,7 @@ export async function createTutorSession(user, body = {}) {
     disciplina,
     topico,
     modo,
+    material,
   });
 
   // Emite token efêmero de curta duração (RF02: chave principal 100% protegida no backend)
@@ -561,6 +645,7 @@ export async function createTutorSession(user, body = {}) {
   if (!sessionRecord) {
     sessionRecord = await db.createLiveSession(user.id, {
       concursoId,
+      materialId: material?.id || null,
       modo,
       banca: bancaId,
       cargo,
@@ -572,6 +657,7 @@ export async function createTutorSession(user, body = {}) {
   } else {
     sessionRecord = await db.updateLiveSession(user.id, sessionRecord.id, {
       status: 'active',
+      materialId: material?.id || sessionRecord.materialId || null,
       banca: bancaId,
       disciplina,
       topico,
@@ -605,12 +691,17 @@ export async function createTutorSession(user, body = {}) {
     ],
   };
 
+  const firstVisId = material?.recursosVisuais?.[0]?.id || '';
   const initialGreetingPrompt =
-    modo === 'resolucao_tela'
-      ? `Inicie a sessão cumprimentando ${user.nome || 'o candidato'} de forma breve (1 frase), confirme que estamos calibrados no perfil da banca ${perfilBanca.sigla} para ${disciplina} (${topico}) no modo Resolução Guiada de Tela e peça para ele exibir ou apontar a questão/código na tela compartilhada.`
-      : modo === 'revisao_rapida'
-        ? `Inicie a sessão cumprimentando ${user.nome || 'o candidato'} em 1 frase curta no modo Revisão Rápida Mãos-Livres da banca ${perfilBanca.sigla} sobre ${disciplina} (${topico}), consulte buscar_questoes_erradas em segundo plano e já lance a primeira pergunta curta estilo ${perfilBanca.sigla}.`
-        : `Inicie a sessão cumprimentando ${user.nome || 'o candidato'} em 1 frase curta como examinador da banca ${perfilBanca.sigla} na disciplina ${disciplina}, e peça para ele começar explicando com suas próprias palavras o tópico "${topico}" (Técnica Feynman).`;
+    modo === 'professor_especialista'
+      ? material
+        ? `Inicie a aula cumprimentando ${user.nome || 'o candidato'} como seu Professor Especialista de ${disciplina} para a banca ${perfilBanca.sigla}. Confirme em 1 frase que analisou profundamente o material "${material.titulo}",${firstVisId ? ` chame apresentar_recurso_visual com recursoId="${firstVisId}" para abrir o primeiro recurso visual no quadro,` : ''} comece ensinando o Módulo 1 ("${material.modulosAula?.[0]?.titulo || topico}") com fidelidade exclusiva ao material e pergunte se ficou claro antes de avançar.`
+        : `Inicie a aula cumprimentando ${user.nome || 'o candidato'} como Professor Especialista de ${disciplina} para a banca ${perfilBanca.sigla} e comece introduzindo de forma didática o tópico "${topico}".`
+      : modo === 'resolucao_tela'
+        ? `Inicie a sessão cumprimentando ${user.nome || 'o candidato'} de forma breve (1 frase), confirme que estamos calibrados no perfil da banca ${perfilBanca.sigla} para ${disciplina} (${topico}) no modo Resolução Guiada de Tela e peça para ele exibir ou apontar a questão/código na tela compartilhada.`
+        : modo === 'revisao_rapida'
+          ? `Inicie a sessão cumprimentando ${user.nome || 'o candidato'} em 1 frase curta no modo Revisão Rápida Mãos-Livres da banca ${perfilBanca.sigla} sobre ${disciplina} (${topico}), consulte buscar_questoes_erradas em segundo plano e já lance a primeira pergunta curta estilo ${perfilBanca.sigla}.`
+          : `Inicie a sessão cumprimentando ${user.nome || 'o candidato'} em 1 frase curta como examinador da banca ${perfilBanca.sigla} na disciplina ${disciplina}, e peça para ele começar explicando com suas próprias palavras o tópico "${topico}" (Técnica Feynman).`;
 
   return {
     sessionId: sessionRecord.id,
@@ -645,8 +736,10 @@ export async function buildUpdatedLiveContext(user, body = {}) {
   const cargo = String(body.cargo || '').trim();
   const concursoId = body.concursoId ? String(body.concursoId) : null;
   const sessionId = body.sessionId ? String(body.sessionId) : null;
+  const materialId = body.materialId ? String(body.materialId) : null;
 
   const concurso = concursoId ? await db.getConcurso(user.id, concursoId) : null;
+  const material = materialId ? await db.getMaterial(user.id, materialId) : null;
   const { systemInstruction, perfilBanca } = await buildLiveSystemInstruction({
     user,
     concurso,
@@ -655,6 +748,7 @@ export async function buildUpdatedLiveContext(user, body = {}) {
     disciplina,
     topico,
     modo,
+    material,
   });
 
   if (sessionId) {
@@ -831,6 +925,145 @@ export async function executeLiveTool(user, { sessionId = null, concursoId = nul
         type: 'avaliacao_registrada',
         avaliacao,
         concursoAtualizado: Boolean(updatedConcurso),
+      },
+    };
+  }
+
+  // Ferramentas do Modo Professor Especialista (baseadas nos PDFs analisados do aluno)
+  const targetMaterialId = context?.materialId || session?.materialId || null;
+  let activeMaterial = targetMaterialId ? await db.getMaterial(user.id, targetMaterialId) : null;
+  if (!activeMaterial && concursoId) {
+    const list = await db.listMateriais(user.id, concursoId);
+    activeMaterial = list[0] || null;
+  }
+
+  if (toolName === 'consultar_material_aluno') {
+    if (!activeMaterial) {
+      return {
+        result: {
+          ok: false,
+          mensagem: 'Nenhum arquivo de material didático foi carregado para esta sessão ainda.',
+        },
+      };
+    }
+    const qNorm = normText(args?.consulta || '');
+    const conceitosFiltrados = qNorm
+      ? (activeMaterial.conceitosChave || []).filter(
+          (c) => normText(c.termo).includes(qNorm) || normText(c.definicaoFiel).includes(qNorm),
+        )
+      : activeMaterial.conceitosChave || [];
+    const modulosFiltrados = qNorm
+      ? (activeMaterial.modulosAula || []).filter(
+          (m) => normText(m.titulo).includes(qNorm) || normText(m.explicacaoDidatica).includes(qNorm),
+        )
+      : activeMaterial.modulosAula || [];
+
+    if (session) {
+      await db.updateLiveSession(user.id, session.id, {
+        toolCallsCount: (Number(session.toolCallsCount) || 0) + 1,
+      }).catch(() => {});
+    }
+
+    return {
+      result: {
+        ok: true,
+        tituloMaterial: activeMaterial.titulo,
+        arquivos: (activeMaterial.arquivos || []).map((a) => a.nome),
+        resumoFiel: activeMaterial.resumoFiel,
+        conceitosEncontrados: (conceitosFiltrados.length ? conceitosFiltrados : (activeMaterial.conceitosChave || [])).slice(0, 8),
+        modulosRelacionados: (modulosFiltrados.length ? modulosFiltrados : (activeMaterial.modulosAula || [])).slice(0, 4),
+        dnaBancaNoMaterial: activeMaterial.dnaBancaNoMaterial,
+      },
+      sideEffect: { type: 'material_consultado', materialId: activeMaterial.id },
+    };
+  }
+
+  if (toolName === 'apresentar_recurso_visual') {
+    if (!activeMaterial) {
+      return {
+        result: {
+          ok: false,
+          mensagem: 'Envie ou selecione um material analisado para projetar recursos visuais no quadro.',
+        },
+      };
+    }
+
+    let visual = null;
+    let updatedMaterial = activeMaterial;
+    if (args?.recursoId) {
+      visual = (activeMaterial.recursosVisuais || []).find((v) => v.id === args.recursoId) || null;
+    }
+    if (!visual) {
+      const formato = ['animacao', 'diagrama_svg', 'imagem_ia'].includes(args?.formato) ? args.formato : 'animacao';
+      const generated = await generateVisualResourceForMaterial(user, activeMaterial.id, {
+        formato,
+        temaVisual: String(args?.temaVisual || fallbackTopico).trim(),
+      });
+      visual = generated.visual;
+      updatedMaterial = generated.material;
+    }
+
+    if (session) {
+      await db.updateLiveSession(user.id, session.id, {
+        toolCallsCount: (Number(session.toolCallsCount) || 0) + 1,
+      }).catch(() => {});
+    }
+
+    return {
+      result: {
+        ok: true,
+        recursoId: visual.id,
+        tipo: visual.tipo,
+        titulo: visual.titulo,
+        mensagem: `Recurso visual "${visual.titulo}" (${visual.tipo}) aberto agora na tela do aluno. Comente brevemente o que ele está enxergando.`,
+      },
+      sideEffect: {
+        type: 'recurso_visual_projetado',
+        visual,
+        material: updatedMaterial,
+      },
+    };
+  }
+
+  if (toolName === 'gerar_questao_estilo_material') {
+    if (!activeMaterial) {
+      return {
+        result: {
+          ok: false,
+          mensagem: 'Nenhum material analisado ativo para gerar questão espelhada.',
+        },
+      };
+    }
+
+    const generated = await generateMoreQuestionsFromMaterial(user, activeMaterial.id, {
+      quantidade: 1,
+      modalidade: args?.modalidade || 'auto',
+      foco: args?.foco || 'equilibrado',
+      subtopico: String(args?.subtopico || fallbackTopico).trim(),
+    });
+    const questao = generated.novasQuestoes?.[0];
+
+    if (session) {
+      await db.updateLiveSession(user.id, session.id, {
+        toolCallsCount: (Number(session.toolCallsCount) || 0) + 1,
+      }).catch(() => {});
+    }
+
+    return {
+      result: {
+        ok: true,
+        questaoId: questao?.id,
+        modalidade: questao?.modalidade,
+        enunciado: questao?.enunciado,
+        alternativas: questao?.alternativas,
+        gabaritoSecretoAteAlunoResponder: questao?.gabarito,
+        comentarioParaAposResposta: questao?.comentarioFiel,
+        instrucaoProfessor: 'A questão já apareceu na tela do aluno! Convide-o a ler/responder e NÃO revele o gabarito antes da tentativa dele.',
+      },
+      sideEffect: {
+        type: 'questao_projetada',
+        questao,
+        material: generated.material,
       },
     };
   }

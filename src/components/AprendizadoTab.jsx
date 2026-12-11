@@ -30,6 +30,7 @@ import {
   BookOpen,
   Loader2,
   Check,
+  GraduationCap,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useConfig } from '../lib/configContext.js';
@@ -48,11 +49,13 @@ import {
   isScreenShareSupported,
 } from '../lib/liveMedia.js';
 import { Badge, EmptyState, Field, Modal, Spinner, useToast } from './ui.jsx';
+import ProfessorWorkspace from './ProfessorWorkspace.jsx';
 
 const MODE_ICONS = {
   arguicao_feynman: Mic,
   resolucao_tela: Monitor,
   revisao_rapida: Zap,
+  professor_especialista: GraduationCap,
 };
 
 const TOOL_LABELS = {
@@ -60,6 +63,9 @@ const TOOL_LABELS = {
   criar_flashcard: 'Salvando novo flashcard de memorização',
   registrar_avaliacao_topico: 'Registrando avaliação de domínio do tópico',
   consultar_perfil_banca: 'Consultando matriz metodológica da banca',
+  consultar_material_aluno: 'Consultando seus materiais didáticos analisados',
+  apresentar_recurso_visual: 'Projetando animação / recurso visual no quadro',
+  gerar_questao_estilo_material: 'Criando questão inédita no estilo da banca e do material',
 };
 
 function fmtClock(sec) {
@@ -288,6 +294,10 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
   const [newCardIds, setNewCardIds] = useState(() => new Set());
   const [avaliacoes, setAvaliacoes] = useState([]);
   const [sessions, setSessions] = useState([]);
+  const [materiais, setMateriais] = useState([]);
+  const [activeMaterialId, setActiveMaterialId] = useState('');
+  const [projectedVisualId, setProjectedVisualId] = useState('');
+  const [projectedQuestionId, setProjectedQuestionId] = useState('');
   const [usageStats, setUsageStats] = useState(null);
   const [lastEndedSummary, setLastEndedSummary] = useState(null);
   const [showNewCardModal, setShowNewCardModal] = useState(false);
@@ -352,7 +362,7 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
     framesEnviados: 0,
   });
   const transcriptRef = useRef([]);
-  const activeContextRef = useRef({ banca, cargo, disciplina: '', topico: '', modo });
+  const activeContextRef = useRef({ banca, cargo, disciplina: '', topico: '', modo, materialId: '' });
 
   // Extrai disciplinas e tópicos do Conteúdo Verticalizado + Provas do concurso
   const conteudoNorm = useMemo(() => normalizeConteudo(concurso.conteudoProgramatico), [concurso.conteudoProgramatico]);
@@ -411,8 +421,9 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
       disciplina: effectiveDisciplina,
       topico: effectiveTopico,
       modo,
+      materialId: activeMaterialId || '',
     };
-  }, [banca, cargo, effectiveDisciplina, effectiveTopico, modo]);
+  }, [banca, cargo, effectiveDisciplina, effectiveTopico, modo, activeMaterialId]);
 
   // Inicializa seletores padrão ao abrir o concurso
   useEffect(() => {
@@ -458,6 +469,11 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
       setAvaliacoes(r.avaliacoes || []);
       setSessions(r.sessions || []);
       setUsageStats(r.usage || null);
+      const mats = r.materiais || [];
+      setMateriais(mats);
+      if (mats.length > 0) {
+        setActiveMaterialId((prev) => (prev && mats.some((m) => m.id === prev) ? prev : mats[0].id));
+      }
     } catch (e) {
       toast(e.message, { type: 'error' });
     } finally {
@@ -789,6 +805,26 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
               toast(`Domínio registrado: ${effect.avaliacao.nivelDominio}% em "${effect.avaliacao.topico}"`);
             } else if (effect?.type === 'perfil_banca' && effect.bancaProfile) {
               setActiveBancaProfile(effect.bancaProfile);
+            } else if (effect?.type === 'recurso_visual_projetado' && effect.visual) {
+              if (effect.material) {
+                setMateriais((prev) => [
+                  effect.material,
+                  ...prev.filter((m) => m.id !== effect.material.id),
+                ]);
+                setActiveMaterialId(effect.material.id);
+              }
+              setProjectedVisualId(effect.visual.id);
+              toast(`Professor abriu no Quadro Visual: "${effect.visual.titulo}"`, { title: 'Quadro Visual Ao Vivo' });
+            } else if (effect?.type === 'questao_projetada' && effect.questao) {
+              if (effect.material) {
+                setMateriais((prev) => [
+                  effect.material,
+                  ...prev.filter((m) => m.id !== effect.material.id),
+                ]);
+                setActiveMaterialId(effect.material.id);
+              }
+              setProjectedQuestionId(effect.questao.id);
+              toast('Professor projetou uma nova questão estilo banca no seu quadro!', { title: 'Hora de praticar' });
             }
 
             if (!cancelledToolIdsRef.current.has(call.id) && liveSessionRef.current) {
@@ -832,6 +868,7 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
       disciplina: ctx.disciplina,
       topico: ctx.topico,
       modo: ctx.modo,
+      materialId: ctx.materialId || undefined,
       sessionId: isReconnect ? sessionIdRef.current : undefined,
       resumptionHandle: isReconnect ? resumptionHandleRef.current : undefined,
     });
@@ -1052,6 +1089,7 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
         disciplina: effectiveDisciplina,
         topico: effectiveTopico,
         modo,
+        materialId: activeMaterialId || undefined,
       });
       setActiveBancaProfile(updated.bancaProfile);
       playerRef.current?.interrupt();
@@ -1120,6 +1158,43 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
     setFlashcards((prev) => [created, ...prev]);
     toast('Flashcard adicionado ao seu caderno!');
   };
+
+  const handleMaterialCreatedOrUpdated = useCallback((mat) => {
+    setMateriais((prev) => [mat, ...prev.filter((m) => m.id !== mat.id)]);
+  }, []);
+
+  const handleMaterialDeleted = useCallback((deletedId) => {
+    setMateriais((prev) => {
+      const next = prev.filter((m) => m.id !== deletedId);
+      setActiveMaterialId((cur) => (cur === deletedId ? (next[0]?.id || '') : cur));
+      return next;
+    });
+  }, []);
+
+  const handleFlashcardsAddedFromMaterial = useCallback((cards = []) => {
+    if (!cards.length) return;
+    setFlashcards((prev) => {
+      const ids = new Set(cards.map((c) => c.id));
+      return [...cards, ...prev.filter((p) => !ids.has(p.id))];
+    });
+    setNewCardIds((prev) => new Set([...prev, ...cards.map((c) => c.id)]));
+  }, []);
+
+  const handleAvaliacaoFromMaterial = useCallback((avaliacao, concursoAtualizado) => {
+    setAvaliacoes((prev) => [avaliacao, ...prev.filter((a) => a.id !== avaliacao.id)]);
+    if (concursoAtualizado) onConcursoUpdated?.();
+  }, [onConcursoUpdated]);
+
+  const handleSaveSummaryToNotes = useCallback(async (summaryText) => {
+    try {
+      const prefix = concurso.anotacoes?.trim() ? `${concurso.anotacoes.trim()}\n\n---\n\n` : '';
+      await api.updateConcurso(concurso.id, { anotacoes: `${prefix}${summaryText}` });
+      onConcursoUpdated?.();
+      toast('Resumo salvo nas Anotações Gerais do concurso!');
+    } catch (e) {
+      toast(e.message, { type: 'error' });
+    }
+  }, [concurso.anotacoes, concurso.id, onConcursoUpdated, toast]);
 
   if (loadingOverview) {
     return <div className="page-loading"><Spinner size={26} label="Carregando Aprendizado Supervisionado…" /></div>;
@@ -1387,6 +1462,28 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
           </div>
         )}
 
+        {/* 2.5. Sala de Aula Visual & Upload Multi-Arquivo quando no modo Professor Especialista */}
+        {modo === 'professor_especialista' && (
+          <ProfessorWorkspace
+            concurso={concurso}
+            banca={banca}
+            cargo={cargo}
+            disciplina={effectiveDisciplina}
+            topico={effectiveTopico}
+            materiais={materiais}
+            activeMaterialId={activeMaterialId}
+            onSelectMaterialId={setActiveMaterialId}
+            onMaterialCreatedOrUpdated={handleMaterialCreatedOrUpdated}
+            onMaterialDeleted={handleMaterialDeleted}
+            onFlashcardsAdded={handleFlashcardsAddedFromMaterial}
+            onAvaliacaoRecorded={handleAvaliacaoFromMaterial}
+            onSaveSummaryToConcursoNotes={handleSaveSummaryToNotes}
+            projectedVisualId={projectedVisualId}
+            projectedQuestionId={projectedQuestionId}
+            isSessionRunning={isSessionRunning}
+          />
+        )}
+
         {/* 3. Barra de Ação Inicial OU Console Ao Vivo */}
         {!isSessionRunning ? (
           <div className="lt-launch-bar">
@@ -1404,7 +1501,10 @@ export default function AprendizadoTab({ concurso, onConcursoUpdated }) {
               disabled={!isLiveConfigured}
               onClick={startSession}
             >
-              <Play size={18} /> Iniciar sessão ao vivo
+              <Play size={18} />
+              {modo === 'professor_especialista'
+                ? 'Iniciar aula por voz ao vivo com o Professor'
+                : 'Iniciar sessão ao vivo'}
             </button>
           </div>
         ) : (
